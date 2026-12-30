@@ -107,6 +107,8 @@ export type CountdownUnit = 'beats' | 'seconds' | 'both';
 
 export interface ScoreOptions {
   selectedChannelKey: string;
+  /** Optional voice layer index within selectedChannelKey (null = all voices) */
+  selectedVoiceIndex: number | null;
   /** Semitones -12..+12 */
   transposeSemitones: number;
   /** Whether transpose shifts only the displayed score (instrument key) or all audio */
@@ -173,6 +175,7 @@ export interface ScoreOptions {
 
 export const DEFAULT_SCORE_OPTIONS: ScoreOptions = {
   selectedChannelKey: '',
+  selectedVoiceIndex: null,
   transposeSemitones: 0,
   transposeScope: 'written',
   normalizeToMiddleC: true,

@@ -430,7 +430,9 @@ function computeRestAndHeldSpans(
 export function buildGrandStaffScore(
   midi: ParsedMidi,
   channel: MidiChannelInfo,
-  options: ScoreOptions
+  options: ScoreOptions,
+  overrideNotes?: RawMidiNote[],
+  voiceBadgeLabel?: string
 ): BuiltScore {
   const isPercussion = channel.isPercussion;
   const audioTransposeSemitones = isPercussion
@@ -440,7 +442,10 @@ export function buildGrandStaffScore(
       : 0;
   const writtenTransposeSemitones = isPercussion ? 0 : options.transposeSemitones;
 
-  const filteredNotes = applyVoiceFilter(channel.notes, options.voiceFilter, midi.ppq);
+  const baseNotes = overrideNotes ?? channel.notes;
+  const filteredNotes = overrideNotes
+    ? baseNotes
+    : applyVoiceFilter(baseNotes, options.voiceFilter, midi.ppq);
   const normalizationOctaves = options.normalizeToMiddleC
     ? computeMiddleCNormalizationOctaves(filteredNotes, writtenTransposeSemitones, isPercussion)
     : 0;
@@ -568,6 +573,9 @@ export function buildGrandStaffScore(
     : formatKeyDisplayName(baseKeyFifths, baseKeyMinor);
 
   const summaryBadges: string[] = [];
+  if (voiceBadgeLabel) {
+    summaryBadges.push(voiceBadgeLabel);
+  }
   if (isPercussion) {
     summaryBadges.push('Percussion Rhythm Staff');
   } else {

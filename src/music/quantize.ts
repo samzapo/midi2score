@@ -16,6 +16,7 @@ import {
   spellMidiPitch,
   transposeKeyFifths,
 } from './theory';
+import { peelSustainedSkyline } from './voiceSplit';
 
 export interface QuantizedNoteSpan {
   sourceNoteIds: number[];
@@ -210,34 +211,18 @@ export function chooseQuantizeStepBeats(
 
 export function applyVoiceFilter(notes: RawMidiNote[], mode: VoiceFilterMode, ppq: number): RawMidiNote[] {
   if (mode === 'full' || notes.length <= 1) return notes;
-  const windowTicks = Math.max(12, Math.round(ppq * 0.125)); // 32nd-note window
-  const sorted = [...notes].sort((a, b) => a.startTick - b.startTick || b.pitch - a.pitch);
-  const kept: RawMidiNote[] = [];
+  // Use sustained-aware skyline so long held melody/bass notes are NOT cut off by shorter overlapping runs
+  const { kept } = peelSustainedSkyline(notes, ppq, mode === 'melody');
+  const trimmed = [...kept].sort((a, b) => a.startTick - b.startTick || b.pitch - a.pitch);
 
-  let i = 0;
-  while (i < sorted.length) {
-    const start = sorted[i]!.startTick;
-    const group: RawMidiNote[] = [];
-    while (i < sorted.length && sorted[i]!.startTick - start <= windowTicks) {
-      group.push(sorted[i]!);
-      i++;
-    }
-    const chosen =
-      mode === 'melody'
-        ? group.reduce((a, b) => (b.pitch > a.pitch ? b : a))
-        : group.reduce((a, b) => (b.pitch < a.pitch ? b : a));
-    kept.push(chosen);
-  }
-
-  // Also trim overlapping previous monophonic note so line stays strictly non-overlapping
-  for (let k = 0; k < kept.length - 1; k++) {
-    const cur = kept[k]!;
-    const next = kept[k + 1]!;
+  for (let k = 0; k < trimmed.length - 1; k++) {
+    const cur = trimmed[k]!;
+    const next = trimmed[k + 1]!;
     if (cur.endTick > next.startTick) {
-      kept[k] = { ...cur, endTick: Math.max(cur.startTick + 1, next.startTick) };
+      trimmed[k] = { ...cur, endTick: Math.max(cur.startTick + 1, next.startTick) };
     }
   }
-  return kept;
+  return trimmed;
 }
 
 const VALID_DURATION_UNITS: Array<{ beats: number; vexDuration: string; dots: number }> = [

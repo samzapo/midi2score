@@ -35,6 +35,7 @@ export class SynthEngine {
 
   private midi: ParsedMidi | null = null;
   private options: ScoreOptions;
+  private selectedVoiceNoteIds: Set<number> | null = null;
   private playing = false;
   private isCountingIn = false;
   private countInEndAudioTime = 0;
@@ -194,6 +195,11 @@ export class SynthEngine {
     this.stop();
     this.midi = midi;
     this.songOffsetSec = 0;
+    this.selectedVoiceNoteIds = null;
+  }
+
+  setSelectedVoiceNoteIds(ids: Set<number> | null) {
+    this.selectedVoiceNoteIds = ids;
   }
 
   updateOptions(options: ScoreOptions) {
@@ -318,19 +324,18 @@ export class SynthEngine {
     this.activeOscNodes.clear();
   }
 
-  private channelShouldPlay(ch: MidiChannelInfo): { play: boolean; gain: number; isSelected: boolean } {
-    const isSelected = ch.key === this.options.selectedChannelKey;
+  private routeNote(ch: MidiChannelInfo, isNoteInMyVoice: boolean): { play: boolean; gain: number; isMyPart: boolean } {
     const chTrim = this.options.channelVolumes[ch.key] ?? 1.0;
     const midiVol = (ch.initialVolume || 100) / 110;
 
-    if (isSelected) {
-      if (this.options.karaokeMode === 'mute-mine') return { play: false, gain: 0, isSelected: true };
-      return { play: true, gain: this.options.myPartVolume * chTrim * midiVol, isSelected: true };
+    if (isNoteInMyVoice) {
+      if (this.options.karaokeMode === 'mute-mine') return { play: false, gain: 0, isMyPart: true };
+      return { play: true, gain: this.options.myPartVolume * chTrim * midiVol, isMyPart: true };
     }
 
-    if (this.options.karaokeMode === 'solo-mine') return { play: false, gain: 0, isSelected: false };
-    if (this.options.mutedChannels[ch.key]) return { play: false, gain: 0, isSelected: false };
-    return { play: true, gain: this.options.accompanimentVolume * chTrim * midiVol, isSelected: false };
+    if (this.options.karaokeMode === 'solo-mine') return { play: false, gain: 0, isMyPart: false };
+    if (this.options.mutedChannels[ch.key]) return { play: false, gain: 0, isMyPart: false };
+    return { play: true, gain: this.options.accompanimentVolume * chTrim * midiVol, isMyPart: false };
   }
 
   private resolveVoice(ch: MidiChannelInfo, isSelected: boolean): SynthFamily {
@@ -402,17 +407,25 @@ export class SynthEngine {
       }
     }
 
-    // Schedule notes per channel
+    // Schedule notes per channel (supporting per-voice isolation inside a polyphonic channel!)
     for (const cursor of this.cursors) {
       const ch = cursor.channel;
-      const route = this.channelShouldPlay(ch);
-      const voice = this.resolveVoice(ch, route.isSelected);
+      const isSelectedCh = ch.key === this.options.selectedChannelKey;
+      const hasVoiceFilter = isSelectedCh && this.selectedVoiceNoteIds !== null;
+      const myRoute = this.routeNote(ch, true);
+      const otherRoute = this.routeNote(ch, false);
+      const myVoice = this.resolveVoice(ch, true);
+      const otherVoice = this.resolveVoice(ch, false);
+
       while (cursor.nextIdx < ch.notes.length) {
         const n = ch.notes[cursor.nextIdx]!;
         if (n.startSec > horizonSongSec) break;
         cursor.nextIdx++;
+        const isMyNote = isSelectedCh && (!hasVoiceFilter || this.selectedVoiceNoteIds!.has(n.id));
+        const route = isMyNote ? myRoute : otherRoute;
         if (!route.play || route.gain <= 0.005) continue;
 
+        const voice = isMyNote ? myVoice : otherVoice;
         const when = this.playbackStartAudioTime + (n.startSec - this.songOffsetSec) / scale;
         if (when < now - 0.05) continue;
         const dur = Math.max(0.04, (n.endSec - n.startSec) / scale);

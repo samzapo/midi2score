@@ -18,6 +18,7 @@ import type {
   VoiceFilterMode,
 } from '../music/types';
 import { KEY_SIG_OPTIONS, TRANSPOSE_PRESETS, midiToShortName } from '../music/theory';
+import type { ExtractedVoiceLayer } from '../music/voiceSplit';
 import { icons } from './icons';
 
 export type DrawerTab = 'score' | 'audio' | 'practice' | 'display';
@@ -110,13 +111,17 @@ export function renderShortcutsModalHtml(): string {
   `;
 }
 
-export function renderChannelBarHtml(midi: ParsedMidi, options: ScoreOptions): string {
+export function renderChannelBarHtml(
+  midi: ParsedMidi,
+  options: ScoreOptions,
+  voices: ExtractedVoiceLayer[] = []
+): string {
   const countText = midi.channels.length === 1 ? '1 part' : `${midi.channels.length} parts`;
   const chips = midi.channels
     .map((ch) => {
       const isSelected = ch.key === options.selectedChannelKey;
       const isMuted = isSelected
-        ? options.karaokeMode === 'mute-mine'
+        ? options.karaokeMode === 'mute-mine' && options.selectedVoiceIndex === null
         : options.karaokeMode === 'solo-mine' || Boolean(options.mutedChannels[ch.key]);
       const range = ch.isPercussion
         ? `${ch.noteCount} hits`
@@ -135,7 +140,37 @@ export function renderChannelBarHtml(midi: ParsedMidi, options: ScoreOptions): s
     })
     .join('');
 
-  return `<span class="channel-label">${countText}</span>${chips}`;
+  let voiceHtml = '';
+  if (voices.length >= 2) {
+    const selCh = midi.channels.find((c) => c.key === options.selectedChannelKey);
+    const totalNotes = selCh?.noteCount ?? voices.reduce((s, v) => s + v.notes.length, 0);
+    const allBtn = `
+      <button class="voice-chip ${options.selectedVoiceIndex === null ? 'active' : ''}"
+              type="button" data-select-voice="all"
+              title="Show and play all ${voices.length} tracked voices together">
+        <span>All Voices</span>
+        <span class="ch-range">${totalNotes}</span>
+      </button>
+    `;
+    const vBtns = voices
+      .map((v) => {
+        const isActive = options.selectedVoiceIndex === v.index;
+        const range = `${midiToShortName(v.minPitch)}–${midiToShortName(v.maxPitch)}`;
+        const durHint = `avg ${v.avgDurationBeats.toFixed(1)}b`;
+        return `
+          <button class="voice-chip ${isActive ? 'active' : ''}"
+                  type="button" data-select-voice="${v.index}"
+                  title="${escapeHtml(v.label)} · ${range} · ${v.notes.length} notes (${durHint}). In Karaoke Mute Mine, only this voice is muted while the remaining voices play as accompaniment.">
+            <span>${escapeHtml(v.shortLabel)}</span>
+            <span class="ch-range">${escapeHtml(range)} · ${v.notes.length}</span>
+          </button>
+        `;
+      })
+      .join('');
+    voiceHtml = `<span class="channel-divider" aria-hidden="true"></span><span class="channel-label">Voices</span>${allBtn}${vBtns}`;
+  }
+
+  return `<span class="channel-label">${countText}</span>${chips}${voiceHtml}`;
 }
 
 export function renderSettingsDrawerContent(

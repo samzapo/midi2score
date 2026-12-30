@@ -10,6 +10,7 @@ import { parseMidiBuffer } from './midi/parser';
 import { createSampleMidiBytes } from './midi/sampleMidi';
 import { exportMidiBytes } from './midi/writer';
 import { buildGrandStaffScore } from './music/grandStaff';
+import { extractChannelVoices, type ExtractedVoiceLayer } from './music/voiceSplit';
 import {
   groupMeasuresIntoSystems,
   groupSystemsIntoPages,
@@ -44,6 +45,7 @@ function loadSavedOptions(): ScoreOptions {
       ...DEFAULT_SCORE_OPTIONS,
       ...parsed,
       selectedChannelKey: '',
+      selectedVoiceIndex: null,
       mutedChannels: {},
       channelVolumes: {},
       loopStartMeasure: null,
@@ -58,6 +60,7 @@ function saveOptions(opts: ScoreOptions) {
   try {
     const toSave: Partial<ScoreOptions> = { ...opts };
     delete toSave.selectedChannelKey;
+    delete toSave.selectedVoiceIndex;
     delete toSave.mutedChannels;
     delete toSave.channelVolumes;
     delete toSave.loopStartMeasure;
@@ -73,6 +76,8 @@ class Midi2ScoreApp {
   private options: ScoreOptions = loadSavedOptions();
   private midi: ParsedMidi | null = null;
   private score: BuiltScore | null = null;
+  private activeChannelVoices: ExtractedVoiceLayer[] = [];
+  private lastVoicesChannelKey = '';
   private systems: MeasureGroup[] = [];
   private renderedSystems: RenderedSystemGeometry[] = [];
   private pages: PageLayout[] = [];
@@ -361,11 +366,13 @@ class Midi2ScoreApp {
     this.options = {
       ...this.options,
       selectedChannelKey: defaultCh.key,
+      selectedVoiceIndex: null,
       mutedChannels: {},
       channelVolumes: {},
       loopStartMeasure: null,
       loopEndMeasure: null,
     };
+    this.lastVoicesChannelKey = '';
     this.synth.updateOptions(this.options);
 
     this.topBar.classList.remove('hidden');
@@ -388,7 +395,31 @@ class Midi2ScoreApp {
       this.midi.channels[0];
     if (!ch) return;
     this.options.selectedChannelKey = ch.key;
-    this.score = buildGrandStaffScore(this.midi, ch, this.options);
+
+    if (this.lastVoicesChannelKey !== ch.key) {
+      this.lastVoicesChannelKey = ch.key;
+      this.activeChannelVoices = extractChannelVoices(ch, this.midi.ppq);
+      if (
+        this.options.selectedVoiceIndex !== null &&
+        this.options.selectedVoiceIndex >= this.activeChannelVoices.length
+      ) {
+        this.options.selectedVoiceIndex = null;
+      }
+    }
+
+    const selectedVoice =
+      this.options.selectedVoiceIndex !== null
+        ? this.activeChannelVoices[this.options.selectedVoiceIndex]
+        : undefined;
+
+    this.synth.setSelectedVoiceNoteIds(selectedVoice ? selectedVoice.noteIds : null);
+    this.score = buildGrandStaffScore(
+      this.midi,
+      ch,
+      this.options,
+      selectedVoice ? selectedVoice.notes : undefined,
+      selectedVoice ? selectedVoice.label : undefined
+    );
     this.synth.updateOptions(this.options);
     this.highlighter.setOptions(this.options);
   }
@@ -424,7 +455,18 @@ class Midi2ScoreApp {
 
   private selectChannel(key: string) {
     if (!this.midi || key === this.options.selectedChannelKey) return;
-    this.updateOptions({ selectedChannelKey: key }, true, true);
+    this.updateOptions({ selectedChannelKey: key, selectedVoiceIndex: null }, true, true);
+  }
+
+  private selectVoice(voiceIndex: number | null) {
+    if (!this.midi || voiceIndex === this.options.selectedVoiceIndex) return;
+    this.updateOptions({ selectedVoiceIndex: voiceIndex }, true, true);
+    if (voiceIndex === null) {
+      this.showToast('Showing all voices');
+    } else {
+      const v = this.activeChannelVoices[voiceIndex];
+      if (v) this.showToast(`${v.label} isolated (${v.notes.length} notes)`);
+    }
   }
 
   private toggleChannelMute(key: string) {
@@ -505,9 +547,15 @@ class Midi2ScoreApp {
 
   private renderChannelBar() {
     if (!this.midi) return;
-    this.channelBar.innerHTML = renderChannelBarHtml(this.midi, this.options);
+    this.channelBar.innerHTML = renderChannelBarHtml(this.midi, this.options, this.activeChannelVoices);
     this.channelBar.querySelectorAll<HTMLButtonElement>('[data-select-channel]').forEach((b) => {
       b.addEventListener('click', () => this.selectChannel(b.dataset.selectChannel!));
+    });
+    this.channelBar.querySelectorAll<HTMLButtonElement>('[data-select-voice]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const val = b.dataset.selectVoice;
+        this.selectVoice(val === 'all' ? null : Number(val));
+      });
     });
   }
 
