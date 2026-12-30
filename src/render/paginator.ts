@@ -26,8 +26,14 @@ function estimateMeasureWeight(m: ScoreMeasure): number {
     ...m.bassExtraVoices.map((v) => v.filter((s) => !s.isRest).length),
     1
   );
-  // Longer/denser measures get proportionally more horizontal width
-  const base = m.isFullRest ? 0.85 : 1.0 + Math.min(2.0, maxNotes * 0.16);
+  const fastCount = [
+    ...m.trebleSlices,
+    ...m.bassSlices,
+    ...m.trebleExtraVoices.flat(),
+    ...m.bassExtraVoices.flat(),
+  ].filter((s) => !s.isRest && (s.vexDuration === '32' || s.vexDuration === '16')).length;
+  // Longer/denser/faster measures get proportionally more horizontal width
+  const base = m.isFullRest ? 0.85 : 1.0 + Math.min(2.6, maxNotes * 0.16 + fastCount * 0.08);
   const headerExtra = (m.showTimeSig ? 0.25 : 0) + (m.showKeySig ? 0.25 : 0);
   return base + headerExtra;
 }

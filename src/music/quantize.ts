@@ -23,6 +23,8 @@ export interface QuantizedNoteSpan {
   staff: 'treble' | 'bass';
   soundingMidis: number[];
   writtenMidis: number[];
+  /** Exact unquantized start beat from MIDI — prevents merging sequential runs into fake chords */
+  rawStartBeat: number;
   startBeat: number;
   endBeat: number;
   startSec: number;
@@ -196,17 +198,65 @@ export function chooseQuantizeStepBeats(
   if (grid === '4') return 1.0;
   if (grid === '8') return 0.5;
   if (grid === '16') return 0.25;
+  if (grid === '32') return 0.125;
+  return chooseStepFromNoteSet(notes, ppq);
+}
 
-  // Auto: inspect onset deviations from eighth-note grid
-  let sixteenthHits = 0;
-  for (const n of notes) {
-    const beats = n.startTick / ppq;
-    const distEighth = Math.abs(beats * 2 - Math.round(beats * 2));
-    const distSixteenth = Math.abs(beats * 4 - Math.round(beats * 4));
-    if (distEighth > 0.14 && distSixteenth < 0.12) sixteenthHits++;
+/**
+ * Picks the cleanest grid for a specific slice of notes (e.g. a single measure)
+ * using sequential inter-onset intervals so rare 16th/32nd runs aren't crushed to 8ths
+ * by a mostly-eighth-note song, while keeping clean bars free of spurious fine rests.
+ */
+export function chooseMeasureQuantizeStepBeats(
+  notes: RawMidiNote[],
+  mStartTick: number,
+  mEndTick: number,
+  ppq: number,
+  grid: QuantizeGrid
+): number {
+  if (grid === '4') return 1.0;
+  if (grid === '8') return 0.5;
+  if (grid === '16') return 0.25;
+  if (grid === '32') return 0.125;
+  const inBar = notes.filter((n) => n.startTick >= mStartTick - ppq * 0.08 && n.startTick < mEndTick - ppq * 0.02);
+  return chooseStepFromNoteSet(inBar, ppq);
+}
+
+function chooseStepFromNoteSet(notes: RawMidiNote[], ppq: number): number {
+  if (notes.length < 2) return 0.5;
+  const starts = notes.map((n) => n.startTick / ppq).sort((a, b) => a - b);
+
+  // Deduplicate simultaneous/rolled onsets (<= 0.065 beats apart)
+  const uniqueOnsets: number[] = [];
+  for (const b of starts) {
+    if (uniqueOnsets.length === 0 || b - uniqueOnsets[uniqueOnsets.length - 1]! > 0.065) {
+      uniqueOnsets.push(b);
+    }
   }
-  const ratio = notes.length > 0 ? sixteenthHits / notes.length : 0;
-  return ratio >= 0.06 ? 0.25 : 0.5;
+
+  let has32 = false;
+  let has16 = false;
+  for (let i = 1; i < uniqueOnsets.length; i++) {
+    const dt = uniqueOnsets[i]! - uniqueOnsets[i - 1]!;
+    if (dt > 0.065 && dt <= 0.19) {
+      has32 = true;
+      break;
+    }
+    if (dt > 0.19 && dt <= 0.34) {
+      has16 = true;
+    }
+  }
+  if (has32) return 0.125;
+  if (has16) return 0.25;
+
+  // Also check off-eighth onset residuals (e.g. a lone sixteenth syncopation or triplet)
+  for (const b of uniqueOnsets) {
+    const distEighth = Math.abs(b * 2 - Math.round(b * 2));
+    if (distEighth > 0.22) {
+      return 0.25;
+    }
+  }
+  return 0.5;
 }
 
 export function applyVoiceFilter(notes: RawMidiNote[], mode: VoiceFilterMode, ppq: number): RawMidiNote[] {
@@ -233,7 +283,9 @@ const VALID_DURATION_UNITS: Array<{ beats: number; vexDuration: string; dots: nu
   { beats: 1.0, vexDuration: 'q', dots: 0 },
   { beats: 0.75, vexDuration: '8', dots: 1 },
   { beats: 0.5, vexDuration: '8', dots: 0 },
+  { beats: 0.375, vexDuration: '16', dots: 1 },
   { beats: 0.25, vexDuration: '16', dots: 0 },
+  { beats: 0.125, vexDuration: '32', dots: 0 },
 ];
 
 export interface DurationToken {
@@ -262,7 +314,7 @@ export function decomposeDuration(
   const halfBarBeat = timeSig.numerator === 4 && timeSig.denominator === 4 ? 2.0 : null;
 
   let guard = 0;
-  while (rem > 0.12 && guard++ < 32) {
+  while (rem > 0.06 && guard++ < 48) {
     // Determine max span allowed before hitting an awkward middle-of-bar split
     let maxSpan = rem;
     if (halfBarBeat !== null && pos < halfBarBeat - EPS && pos + rem > halfBarBeat + EPS) {
@@ -298,7 +350,7 @@ export function decomposeDuration(
       }
     }
     if (!picked) {
-      picked = { beats: Math.min(0.25, rem), vexDuration: '16', dots: 0 };
+      picked = { beats: Math.min(0.125, rem), vexDuration: '32', dots: 0 };
     }
     tokens.push(picked);
     pos += picked.beats;
@@ -350,8 +402,8 @@ function buildVoiceMeasureSlices(
 
   const byMeasure: QuantizedNoteSpan[][] = measures.map(() => []);
   for (const g of spans) {
-    if (g.endBeat - g.startBeat < 0.12) {
-      g.endBeat = g.startBeat + 0.25;
+    if (g.endBeat - g.startBeat < 0.08) {
+      g.endBeat = g.startBeat + 0.125;
     }
     for (let mi = 0; mi < measures.length; mi++) {
       const m = measures[mi]!;
@@ -374,7 +426,7 @@ function buildVoiceMeasureSlices(
     const idPrefix = `${staff[0]}v${voiceIdx}-${mi}`;
 
     const pushRest = (offset: number, dur: number) => {
-      if (dur < 0.12) return;
+      if (dur < 0.08) return;
       if (Math.abs(offset) < 0.001 && Math.abs(dur - mLen) < 0.001) {
         const startTick = m.startTick;
         const endTick = m.endTick;
@@ -450,7 +502,7 @@ function buildVoiceMeasureSlices(
       const segDur = segEndGlobal - segStartGlobal;
       if (segDur < 0.05) continue;
 
-      if (segOffset > cursor + 0.12) {
+      if (segOffset > cursor + 0.08) {
         pushRest(cursor, segOffset - cursor);
         cursor = segOffset;
       } else if (segOffset < cursor - 0.01) {
@@ -512,7 +564,7 @@ function buildVoiceMeasureSlices(
       });
     }
 
-    if (mLen - cursor > 0.12) {
+    if (mLen - cursor > 0.08) {
       pushRest(cursor, mLen - cursor);
     }
 
@@ -544,12 +596,15 @@ export function buildMeasureVoices(
         (b.writtenMidis[0] ?? 0) - (a.writtenMidis[0] ?? 0)
     );
 
-  // Merge strictly simultaneous notes sharing BOTH onset AND similar duration (<= 0.25 beat diff)
-  // so sustained melody notes are NOT swallowed into short accompaniment pulses.
+  // Merge strictly simultaneous notes sharing BOTH quantized onset, RAW onset (<= 0.065 beats),
+  // AND similar duration (<= 0.25 beat diff). Fast sequential runs never collapse into fake chords!
   const grouped: QuantizedNoteSpan[] = [];
   for (const sp of staffSpans) {
     const match = grouped.find(
-      (g) => Math.abs(g.startBeat - sp.startBeat) < 0.001 && Math.abs(g.endBeat - sp.endBeat) <= 0.251
+      (g) =>
+        Math.abs(g.startBeat - sp.startBeat) < 0.001 &&
+        Math.abs(g.rawStartBeat - sp.rawStartBeat) <= 0.065 &&
+        Math.abs(g.endBeat - sp.endBeat) <= 0.251
     );
     if (match) {
       match.sourceNoteIds.push(...sp.sourceNoteIds);

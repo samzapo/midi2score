@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyVoiceFilter, decomposeDuration } from '../src/music/quantize';
+import { applyVoiceFilter, chooseMeasureQuantizeStepBeats, decomposeDuration } from '../src/music/quantize';
 import type { RawMidiNote } from '../src/music/types';
 
 describe('quantize helpers', () => {
@@ -32,5 +32,21 @@ describe('quantize helpers', () => {
     expect(applyVoiceFilter(chord, 'melody', 480).map((n) => n.pitch)).toEqual([72]);
     expect(applyVoiceFilter(chord, 'bass', 480).map((n) => n.pitch)).toEqual([48]);
     expect(applyVoiceFilter(chord, 'full', 480).length).toBe(3);
+  });
+
+  it('selects 1/32 grid automatically for fast ascending runs without affecting simple eighth-note bars', () => {
+    const ppq = 1024;
+    const notes: RawMidiNote[] = [
+      // Bar 1: simple eighths
+      { id: 1, port: 0, channel: 0, pitch: 60, velocity: 80, startTick: 0, endTick: 500, startSec: 0, endSec: 0.2, program: 0, trackIndex: 0 },
+      { id: 2, port: 0, channel: 0, pitch: 62, velocity: 80, startTick: 512, endTick: 1000, startSec: 0.25, endSec: 0.45, program: 0, trackIndex: 0 },
+      // Bar 2: four 32nd-note pickup notes (4.505, 4.625, 4.747, 4.870)
+      { id: 3, port: 0, channel: 0, pitch: 77, velocity: 80, startTick: Math.round(7.505 * ppq), endTick: Math.round(7.617 * ppq), startSec: 3.0, endSec: 3.05, program: 0, trackIndex: 0 },
+      { id: 4, port: 0, channel: 0, pitch: 79, velocity: 80, startTick: Math.round(7.625 * ppq), endTick: Math.round(7.739 * ppq), startSec: 3.06, endSec: 3.11, program: 0, trackIndex: 0 },
+      { id: 5, port: 0, channel: 0, pitch: 81, velocity: 80, startTick: Math.round(7.747 * ppq), endTick: Math.round(7.862 * ppq), startSec: 3.12, endSec: 3.17, program: 0, trackIndex: 0 },
+      { id: 6, port: 0, channel: 0, pitch: 83, velocity: 80, startTick: Math.round(7.870 * ppq), endTick: Math.round(7.992 * ppq), startSec: 3.18, endSec: 3.24, program: 0, trackIndex: 0 },
+    ];
+    expect(chooseMeasureQuantizeStepBeats(notes, 0, 4 * ppq, ppq, 'auto')).toBe(0.5);
+    expect(chooseMeasureQuantizeStepBeats(notes, 4 * ppq, 8 * ppq, ppq, 'auto')).toBe(0.125);
   });
 });

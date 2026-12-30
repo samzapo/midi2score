@@ -296,10 +296,11 @@ export function renderSettingsDrawerContent(
       <div class="field">
         <label for="opt-quantize">Rhythm quantization grid</label>
         <select id="opt-quantize">
-          <option value="auto" ${options.quantizeGrid === 'auto' ? 'selected' : ''}>Auto (1/8 or 1/16)</option>
+          <option value="auto" ${options.quantizeGrid === 'auto' ? 'selected' : ''}>Auto (per-bar 1/8, 1/16, 1/32)</option>
           <option value="4" ${options.quantizeGrid === '4' ? 'selected' : ''}>Quarter note (1/4)</option>
           <option value="8" ${options.quantizeGrid === '8' ? 'selected' : ''}>Eighth note (1/8)</option>
           <option value="16" ${options.quantizeGrid === '16' ? 'selected' : ''}>Sixteenth note (1/16)</option>
+          <option value="32" ${options.quantizeGrid === '32' ? 'selected' : ''}>Thirty-second note (1/32)</option>
         </select>
       </div>
 

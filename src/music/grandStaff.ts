@@ -22,7 +22,7 @@ import {
   applyVoiceFilter,
   buildMeasureSkeleton,
   buildMeasureVoices,
-  chooseQuantizeStepBeats,
+  chooseMeasureQuantizeStepBeats,
   type QuantizedNoteSpan,
 } from './quantize';
 
@@ -459,14 +459,28 @@ export function buildGrandStaffScore(
     writtenTranspose: writtenTransposeSemitones,
   });
 
-  const qStep = chooseQuantizeStepBeats(filteredNotes, midi.ppq, options.quantizeGrid);
-  const quantizeTick = (tick: number) => {
+  // Precompute an adaptive quantization step per measure so fast 16th/32nd runs
+  // stay crisp and separated without polluting simple bars with fine rests.
+  const measureSteps = measures.map((m) =>
+    chooseMeasureQuantizeStepBeats(filteredNotes, m.startTick, m.endTick, midi.ppq, options.quantizeGrid)
+  );
+  const stepAtTick = (tick: number): number => {
+    for (let mi = 0; mi < measures.length; mi++) {
+      const m = measures[mi]!;
+      if (tick >= m.startTick - midi.ppq * 0.04 && tick < m.endTick - midi.ppq * 0.04) {
+        return measureSteps[mi]!;
+      }
+    }
+    return measureSteps[measureSteps.length - 1] ?? 0.25;
+  };
+  const quantizeTick = (tick: number, forceStep?: number) => {
+    const step = forceStep ?? stepAtTick(tick);
     const beats = tick / midi.ppq;
-    const snapped = Math.round(beats / qStep) * qStep;
+    const snapped = Math.round(beats / step) * step;
     return Math.max(0, snapped);
   };
 
-  // Detect simultaneous onsets to enable clean chord splitting across C4 when polyphonic
+  // Detect simultaneous onsets (within 0.065 beats) to enable clean chord splitting across C4
   const onsetCounts = new Map<number, number>();
   for (const n of filteredNotes) {
     const qb = Math.round(quantizeTick(n.startTick) * 100);
@@ -480,9 +494,11 @@ export function buildGrandStaffScore(
   let writtenMax = 0;
 
   for (const n of filteredNotes) {
-    const startBeat = quantizeTick(n.startTick);
-    let endBeat = quantizeTick(n.endTick);
-    if (endBeat <= startBeat + 0.001) endBeat = startBeat + qStep;
+    const rawStartBeat = n.startTick / midi.ppq;
+    const localStep = stepAtTick(n.startTick);
+    const startBeat = quantizeTick(n.startTick, localStep);
+    let endBeat = quantizeTick(n.endTick, localStep);
+    if (endBeat <= startBeat + 0.001) endBeat = startBeat + localStep;
 
     const soundingMidi = isPercussion
       ? n.pitch
@@ -514,6 +530,7 @@ export function buildGrandStaffScore(
       staff,
       soundingMidis: [isPercussion ? n.pitch : Math.max(0, Math.min(127, n.pitch + audioTransposeSemitones))],
       writtenMidis: [displayMidi],
+      rawStartBeat,
       startBeat,
       endBeat,
       startSec: midi.tickToSeconds(sTick),

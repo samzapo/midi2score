@@ -91,7 +91,7 @@ export interface ParsedMidi {
 export type NoteLetterMode = 'off' | 'letter' | 'letterAcc' | 'letterOct' | 'solfege';
 export type ViewMode = 'scroll' | 'twopage';
 export type KaraokeAudioMode = 'all' | 'mute-mine' | 'solo-mine';
-export type QuantizeGrid = 'auto' | '4' | '8' | '16';
+export type QuantizeGrid = 'auto' | '4' | '8' | '16' | '32';
 export type VoiceFilterMode = 'full' | 'melody' | 'bass';
 export type EnharmonicPreference = 'auto' | 'sharp' | 'flat';
 export type OttavaMode = 'auto' | '8v-only' | 'off';

@@ -324,14 +324,20 @@ export function renderGrandStaffSystem(params: RenderSystemParams): RenderedSyst
   // Measure widths weighted by header space + note density
   const headerExtras = group.measures.map((m, i) => estimateMeasureMinExtra(m, i === 0));
   const contentWeights = group.measures.map((m) => {
+    const tNotes = m.trebleSlices.filter((s) => !s.isRest);
+    const bNotes = m.bassSlices.filter((s) => !s.isRest);
     const n = Math.max(
-      m.trebleSlices.filter((s) => !s.isRest).length,
+      tNotes.length,
       ...m.trebleExtraVoices.map((v) => v.filter((s) => !s.isRest).length),
-      m.bassSlices.filter((s) => !s.isRest).length,
+      bNotes.length,
       ...m.bassExtraVoices.map((v) => v.filter((s) => !s.isRest).length),
       1
     );
-    return m.isFullRest ? 1.0 : 1.15 + Math.min(3.2, n * 0.24);
+    const fastCount =
+      [...tNotes, ...bNotes, ...m.trebleExtraVoices.flat(), ...m.bassExtraVoices.flat()].filter(
+        (s) => !s.isRest && (s.vexDuration === '32' || s.vexDuration === '16')
+      ).length;
+    return m.isFullRest ? 1.0 : 1.15 + Math.min(3.8, n * 0.24 + fastCount * 0.14);
   });
   const totalHeaders = headerExtras.reduce((a, b) => a + b, 0);
   const flexSpace = Math.max(group.measures.length * 60, usableWidth - totalHeaders);
@@ -629,12 +635,15 @@ export function renderGrandStaffSystem(params: RenderSystemParams): RenderedSyst
         }
 
         const label = formatNoteLetterText(p, options.noteLetters);
-        const radius = label.length >= 3 ? 8.2 : 7.3;
+        const isFast = slice.vexDuration === '32';
+        const radius = isFast ? (label.length >= 3 ? 7.0 : 6.4) : (label.length >= 3 ? 8.2 : 7.3);
         const baseColor = options.colorCodedNotes ? notePitchColor(p.letter) : palette.ink;
         const fill = isHollow ? palette.paper : baseColor;
         const stroke = baseColor;
         const textFill = isHollow ? baseColor : palette.paper;
-        const fontSize = label.length >= 3 ? 6.8 : label.length === 2 ? 8.0 : 9.4;
+        const fontSize = isFast
+          ? (label.length >= 3 ? 5.8 : label.length === 2 ? 6.8 : 8.2)
+          : (label.length >= 3 ? 6.8 : label.length === 2 ? 8.0 : 9.4);
 
         const circle = svgEl('circle', {
           cx: hx.toFixed(1),
