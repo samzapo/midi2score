@@ -25,6 +25,61 @@ export interface PlaybackVisualFrame {
   countdown: ActiveCountdownState | null;
 }
 
+export interface ScrollSystemAnchor {
+  startSec: number;
+  endSec: number;
+  centerY: number;
+}
+
+function smootherstep(t: number): number {
+  const x = Math.max(0, Math.min(1, t));
+  return x * x * x * (x * (x * 6 - 15) + 10);
+}
+
+/**
+ * Computes a continuous, C¹-smooth vertical scroll target across all lines:
+ * - Holds the active line calmly near center through most of the line (gentle 8% creep)
+ * - Smoothly accelerates across the line break using quintic smootherstep to recenter on the next line
+ * - Zero discontinuities between lines
+ */
+export function computeContinuousScrollCenterY(
+  systems: ScrollSystemAnchor[],
+  timeSec: number,
+  holdDrift = 0.08
+): number {
+  const n = systems.length;
+  if (n === 0) return 0;
+  if (n === 1) return systems[0]!.centerY;
+  if (timeSec <= systems[0]!.startSec) return systems[0]!.centerY;
+  if (timeSec >= systems[n - 1]!.endSec) return systems[n - 1]!.centerY;
+
+  let y = systems[0]!.centerY;
+  const clampedDrift = Math.max(0, Math.min(0.4, holdDrift));
+
+  for (let k = 0; k < n - 1; k++) {
+    const cur = systems[k]!;
+    const next = systems[k + 1]!;
+    const deltaY = next.centerY - cur.centerY;
+    const curDur = Math.max(0.2, cur.endSec - cur.startSec);
+    const nextDur = Math.max(0.2, next.endSec - next.startSec);
+
+    // Subtle linear creep across the line so the score always feels gently alive
+    const driftFrac = Math.max(0, Math.min(1, (timeSec - cur.startSec) / curDur));
+
+    // Smooth recenter window centered around the line break:
+    // keeps even the final measure comfortably near center, then glides cleanly into the next line.
+    const pre = Math.min(1.4, curDur * 0.16);
+    const post = Math.min(0.95, nextDur * 0.14);
+    const transStart = cur.endSec - pre;
+    const transEnd = cur.endSec + post;
+    const transFrac = smootherstep((timeSec - transStart) / Math.max(0.1, transEnd - transStart));
+
+    y += deltaY * (clampedDrift * driftFrac + (1 - clampedDrift) * transFrac);
+  }
+
+  return y;
+}
+
 export class HighlightEngine {
   private systems: RenderedSystemGeometry[] = [];
   private pages: PageLayout[] = [];
@@ -268,20 +323,21 @@ export class HighlightEngine {
     }
     this.activeSlices = nextActive;
 
-    // Continuous smooth vertical scroll: zero discontinuities through the whole song!
+    // Continuous smooth vertical scroll: holds current line near center, then smoothly glides across the line break
     if (this.options.viewMode === 'scroll' && this.viewportEl && this.scrollTrack) {
       const viewH = this.viewportEl.clientHeight;
       const anchorY = viewH * this.options.scrollAnchorRatio;
-      const curCenter = sys.container.offsetTop + sys.height * 0.5;
-      const nextSys = this.systems[sys.systemIndex + 1];
-      let targetCenter = curCenter;
-
-      if (nextSys) {
-        const nextCenter = nextSys.container.offsetTop + nextSys.height * 0.5;
-        const sysDur = Math.max(0.05, sys.endSec - sys.startSec);
-        const sysProgress = Math.max(0, Math.min(1, (timeSec - sys.startSec) / sysDur));
-        targetCenter = curCenter + (nextCenter - curCenter) * sysProgress;
-      }
+      const targetCenter =
+        snapScroll || !isPlaying
+          ? sys.container.offsetTop + sys.height * 0.5
+          : computeContinuousScrollCenterY(
+              this.systems.map((s) => ({
+                startSec: s.startSec,
+                endSec: s.endSec,
+                centerY: s.container.offsetTop + s.height * 0.5,
+              })),
+              timeSec
+            );
 
       const maxScroll = Math.max(0, this.scrollTrack.scrollHeight - viewH + 140);
       const desiredY = Math.max(-10, Math.min(maxScroll, targetCenter - anchorY));
@@ -289,9 +345,9 @@ export class HighlightEngine {
       if (snapScroll || !isPlaying) {
         this.currentScrollY = desiredY;
       } else {
-        // Gentle lerp removes micro-jitter while keeping continuous speed lockstep with music
+        // Gentle lerp smooths start/resume transitions while preserving continuous curve lockstep
         const diff = desiredY - this.currentScrollY;
-        this.currentScrollY = Math.abs(diff) > 180 ? desiredY : this.currentScrollY + diff * 0.22;
+        this.currentScrollY = Math.abs(diff) > 220 ? desiredY : this.currentScrollY + diff * 0.18;
       }
       this.scrollTrack.style.transform = `translate3d(0, ${(-this.currentScrollY).toFixed(2)}px, 0)`;
     }
