@@ -1,0 +1,22 @@
+{
+  "name": "midi2score",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Convert multi-channel MIDI files into readable grand-staff karaoke sheet music with transposition, note letters, ottava annotations, and Web Audio accompaniment.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "vexflow": "^5.12.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  }
+}
