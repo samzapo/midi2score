@@ -724,8 +724,8 @@ class Midi2ScoreApp {
       const padX = this.isFullscreen ? 28 : 36;
       const gap = this.isFullscreen ? 14 : 18;
       const availPageW = Math.max(320, Math.floor((viewW - padX - gap) / 2) - 26);
-      const availPageH = Math.max(300, viewH - (this.isFullscreen ? 28 : 36) - 56);
-      const sysH = availPageH >= 880 ? 226 : availPageH >= 660 ? 216 : 206;
+      const availPageH = Math.max(300, viewH - (this.isFullscreen ? 32 : 36) - 70);
+      const sysH = availPageH >= 880 ? 226 : availPageH >= 660 ? 216 : 204;
       const sysPerPage = Math.max(1, Math.floor(availPageH / sysH));
       const firstPageCap = Math.max(1, Math.floor((availPageH - 58) / sysH));
 
@@ -832,12 +832,14 @@ class Midi2ScoreApp {
     if (!this.score) return;
     if (this.synth.isPlaying()) {
       this.synth.pause();
-      this.revealChrome();
+      // Keep fullscreen chrome hidden on Space pause; mouse movement reveals it.
     } else {
       const cur = this.synth.getCurrentSongSec();
       const useCountIn = cur < 0.08 && this.options.countInBars > 0;
       this.synth.play(cur, useCountIn);
-      if (this.isFullscreen) this.scheduleChromeHide();
+      if (this.isFullscreen && !this.shellEl.classList.contains('chrome-hidden')) {
+        this.scheduleChromeHide();
+      }
     }
     this.syncPlayButton();
   }
