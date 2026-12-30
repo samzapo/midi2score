@@ -21,7 +21,9 @@ export interface PageLayout {
 function estimateMeasureWeight(m: ScoreMeasure): number {
   const maxNotes = Math.max(
     m.trebleSlices.filter((s) => !s.isRest).length,
+    ...m.trebleExtraVoices.map((v) => v.filter((s) => !s.isRest).length),
     m.bassSlices.filter((s) => !s.isRest).length,
+    ...m.bassExtraVoices.map((v) => v.filter((s) => !s.isRest).length),
     1
   );
   // Longer/denser measures get proportionally more horizontal width

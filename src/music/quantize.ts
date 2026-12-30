@@ -142,7 +142,8 @@ export function buildMeasureSkeleton(
     const tsKey = `${ts.numerator}/${ts.denominator}`;
     const showTimeSig = index === 0 || tsKey !== prevTsKey;
     const showKeySig = !channel.isPercussion && (index === 0 || keySigVex !== prevKeyVex);
-    const showTempo = index === 0 || Math.abs(bpm - prevBpm) >= 2;
+    // Ignore tiny Human Playback rubato dips (e.g. 192 -> 185 -> 192); show real tempo shifts.
+    const showTempo = index === 0 || Math.abs(bpm - prevBpm) >= 12;
 
     const marker = midi.markers.find((m) => m.tick >= tick - 4 && m.tick < endTick - 4);
     const barLyrics = midi.lyrics
@@ -170,6 +171,8 @@ export function buildMeasureSkeleton(
       lyrics: barLyrics,
       trebleSlices: [],
       bassSlices: [],
+      trebleExtraVoices: [],
+      bassExtraVoices: [],
       isFullRest: true,
     });
 
@@ -320,62 +323,34 @@ export function decomposeDuration(
   return tokens;
 }
 
-export function buildMeasureSlices(
+export interface MeasureVoicePack {
+  primary: ScoreNoteSlice[];
+  extras: ScoreNoteSlice[][];
+}
+
+const MAX_VOICES_PER_STAFF = 3;
+
+function buildVoiceMeasureSlices(
   measures: ScoreMeasure[],
-  noteSpans: QuantizedNoteSpan[],
+  voiceSpans: QuantizedNoteSpan[],
   staff: 'treble' | 'bass',
   ppq: number,
   midi: ParsedMidi,
   enharmonicPref: EnharmonicPreference,
   legatoSnap: number,
-  isPercussion: boolean
+  isPercussion: boolean,
+  voiceIdx: number,
+  seqRef: { value: number }
 ): ScoreNoteSlice[][] {
-  const byMeasure: QuantizedNoteSpan[][] = measures.map(() => []);
-  const staffSpans = noteSpans
-    .filter((s) => s.staff === staff)
-    .sort((a, b) => a.startBeat - b.startBeat || (a.writtenMidis[0] ?? 0) - (b.writtenMidis[0] ?? 0));
+  const spans = [...voiceSpans].sort(
+    (a, b) => a.startBeat - b.startBeat || (a.writtenMidis[0] ?? 0) - (b.writtenMidis[0] ?? 0)
+  );
 
-  // Merge strictly simultaneous notes sharing exact quantized onset into single chord slices
-  // (keeping separate durations if vastly different by clamping chord duration to median/longest non-overlapping)
-  const grouped: QuantizedNoteSpan[] = [];
-  for (const sp of staffSpans) {
-    const prev = grouped[grouped.length - 1];
-    if (prev && Math.abs(prev.startBeat - sp.startBeat) < 0.001) {
-      // Combine into chord
-      prev.sourceNoteIds.push(...sp.sourceNoteIds);
-      for (let i = 0; i < sp.writtenMidis.length; i++) {
-        const w = sp.writtenMidis[i]!;
-        if (!prev.writtenMidis.includes(w)) {
-          prev.writtenMidis.push(w);
-          prev.soundingMidis.push(sp.soundingMidis[i]!);
-        }
-      }
-      prev.endBeat = Math.max(prev.endBeat, sp.endBeat);
-      prev.endSec = Math.max(prev.endSec, sp.endSec);
-      prev.endTick = Math.max(prev.endTick, sp.endTick);
-    } else {
-      grouped.push({
-        ...sp,
-        sourceNoteIds: [...sp.sourceNoteIds],
-        soundingMidis: [...sp.soundingMidis],
-        writtenMidis: [...sp.writtenMidis],
-      });
-    }
-  }
-
-  // Sort chord notes low -> high for clean VexFlow engraving
-  for (const g of grouped) {
-    const pairs = g.writtenMidis.map((w, i) => ({ w, s: g.soundingMidis[i] ?? w }));
-    pairs.sort((a, b) => a.w - b.w);
-    g.writtenMidis = pairs.map((p) => p.w);
-    g.soundingMidis = pairs.map((p) => p.s);
-  }
-
-  // Trim overlaps for single-voice readability per staff, and optionally snap tiny staccato gaps
-  const gapThreshold = Math.max(0, legatoSnap) * 0.65; // up to 0.65 beats
-  for (let i = 0; i < grouped.length - 1; i++) {
-    const cur = grouped[i]!;
-    const next = grouped[i + 1]!;
+  // Within a single non-overlapping voice, gently fill tiny staccato gaps
+  const gapThreshold = Math.max(0, legatoSnap) * 0.65;
+  for (let i = 0; i < spans.length - 1; i++) {
+    const cur = spans[i]!;
+    const next = spans[i + 1]!;
     const gap = next.startBeat - cur.endBeat;
     if (gap < 0) {
       cur.endBeat = next.startBeat;
@@ -384,12 +359,12 @@ export function buildMeasureSlices(
     } else if (gap > 0 && gap <= gapThreshold && cur.endBeat < next.startBeat) {
       cur.endBeat = next.startBeat;
       cur.endTick = next.startTick;
-      cur.endSec = next.startSec;
+      cur.endSec = next.endSec;
     }
   }
 
-  // Assign spans into measures (splitting across barlines!)
-  for (const g of grouped) {
+  const byMeasure: QuantizedNoteSpan[][] = measures.map(() => []);
+  for (const g of spans) {
     if (g.endBeat - g.startBeat < 0.12) {
       g.endBeat = g.startBeat + 0.25;
     }
@@ -403,22 +378,23 @@ export function buildMeasureSlices(
     }
   }
 
-  let sliceSeq = 1;
   return measures.map((m, mi) => {
     const mStart = m.startBeatGlobal;
     const mEnd = m.startBeatGlobal + m.lengthBeats;
     const mLen = m.lengthBeats;
     const items = byMeasure[mi]!;
+    if (voiceIdx > 0 && items.length === 0) return [];
+
     const slices: ScoreNoteSlice[] = [];
+    const idPrefix = `${staff[0]}v${voiceIdx}-${mi}`;
 
     const pushRest = (offset: number, dur: number) => {
       if (dur < 0.12) return;
-      // Full-measure rest shortcut
       if (Math.abs(offset) < 0.001 && Math.abs(dur - mLen) < 0.001) {
         const startTick = m.startTick;
         const endTick = m.endTick;
         slices.push({
-          id: `${staff[0]}-${mi}-${sliceSeq++}`,
+          id: `${idPrefix}-${seqRef.value++}`,
           sourceNoteIds: [],
           staff,
           offsetBeats: 0,
@@ -452,7 +428,7 @@ export function buildMeasureSlices(
         const sTick = m.startTick + Math.round(cursor * ppq);
         const eTick = m.startTick + Math.round((cursor + tok.beats) * ppq);
         slices.push({
-          id: `${staff[0]}-${mi}-${sliceSeq++}`,
+          id: `${idPrefix}-${seqRef.value++}`,
           sourceNoteIds: [],
           staff,
           offsetBeats: cursor,
@@ -522,7 +498,7 @@ export function buildMeasureSlices(
         });
 
         slices.push({
-          id: `${staff[0]}-${mi}-${sliceSeq++}`,
+          id: `${idPrefix}-${seqRef.value++}`,
           sourceNoteIds: [...g.sourceNoteIds],
           staff,
           offsetBeats: cursor,
@@ -557,4 +533,155 @@ export function buildMeasureSlices(
 
     return slices;
   });
+}
+
+/**
+ * Separates a staff's notes into up to MAX_VOICES_PER_STAFF non-overlapping voices
+ * so long sustained notes overlapping faster arpeggios/runs preserve their full durations
+ * instead of getting truncated to sixteenth notes.
+ */
+export function buildMeasureVoices(
+  measures: ScoreMeasure[],
+  noteSpans: QuantizedNoteSpan[],
+  staff: 'treble' | 'bass',
+  ppq: number,
+  midi: ParsedMidi,
+  enharmonicPref: EnharmonicPreference,
+  legatoSnap: number,
+  isPercussion: boolean
+): MeasureVoicePack[] {
+  const staffSpans = noteSpans
+    .filter((s) => s.staff === staff)
+    .sort(
+      (a, b) =>
+        a.startBeat - b.startBeat ||
+        b.endBeat - b.startBeat - (a.endBeat - a.startBeat) ||
+        (b.writtenMidis[0] ?? 0) - (a.writtenMidis[0] ?? 0)
+    );
+
+  // Merge strictly simultaneous notes sharing BOTH onset AND similar duration (<= 0.25 beat diff)
+  // so sustained melody notes are NOT swallowed into short accompaniment pulses.
+  const grouped: QuantizedNoteSpan[] = [];
+  for (const sp of staffSpans) {
+    const match = grouped.find(
+      (g) => Math.abs(g.startBeat - sp.startBeat) < 0.001 && Math.abs(g.endBeat - sp.endBeat) <= 0.251
+    );
+    if (match) {
+      match.sourceNoteIds.push(...sp.sourceNoteIds);
+      for (let i = 0; i < sp.writtenMidis.length; i++) {
+        const w = sp.writtenMidis[i]!;
+        if (!match.writtenMidis.includes(w)) {
+          match.writtenMidis.push(w);
+          match.soundingMidis.push(sp.soundingMidis[i]!);
+        }
+      }
+      match.endBeat = Math.max(match.endBeat, sp.endBeat);
+      match.endSec = Math.max(match.endSec, sp.endSec);
+      match.endTick = Math.max(match.endTick, sp.endTick);
+    } else {
+      grouped.push({
+        ...sp,
+        sourceNoteIds: [...sp.sourceNoteIds],
+        soundingMidis: [...sp.soundingMidis],
+        writtenMidis: [...sp.writtenMidis],
+      });
+    }
+  }
+
+  for (const g of grouped) {
+    const pairs = g.writtenMidis.map((w, i) => ({ w, s: g.soundingMidis[i] ?? w }));
+    pairs.sort((a, b) => a.w - b.w);
+    g.writtenMidis = pairs.map((p) => p.w);
+    g.soundingMidis = pairs.map((p) => p.s);
+  }
+
+  // Greedy voice packing: longer/higher notes processed first claim Voice 0 (sustained upper line).
+  const voiceBuckets: QuantizedNoteSpan[][] = [];
+  const voiceEndBeats: number[] = [];
+
+  for (const g of grouped) {
+    let chosen = -1;
+    for (let v = 0; v < voiceBuckets.length; v++) {
+      if (voiceEndBeats[v]! <= g.startBeat + 0.001) {
+        chosen = v;
+        break;
+      }
+    }
+    if (chosen === -1) {
+      if (voiceBuckets.length < MAX_VOICES_PER_STAFF) {
+        chosen = voiceBuckets.length;
+        voiceBuckets.push([]);
+        voiceEndBeats.push(0);
+      } else {
+        let earliest = 0;
+        for (let v = 1; v < voiceBuckets.length; v++) {
+          if (voiceEndBeats[v]! < voiceEndBeats[earliest]!) earliest = v;
+        }
+        chosen = earliest;
+      }
+    }
+    voiceBuckets[chosen]!.push(g);
+    voiceEndBeats[chosen] = Math.max(voiceEndBeats[chosen]!, g.endBeat);
+  }
+
+  if (voiceBuckets.length === 0) voiceBuckets.push([]);
+
+  const seqRef = { value: 1 };
+  const allByMeasure = voiceBuckets.map((bucket, vi) =>
+    buildVoiceMeasureSlices(
+      measures,
+      bucket,
+      staff,
+      ppq,
+      midi,
+      enharmonicPref,
+      voiceBuckets.length === 1 ? legatoSnap : 0,
+      isPercussion,
+      vi,
+      seqRef
+    )
+  );
+
+  return measures.map((_, mi) => {
+    const nonEmpty = allByMeasure
+      .map((arr) => arr[mi]!)
+      .filter((slices) => slices.some((s) => !s.isRest));
+    if (nonEmpty.length === 0) {
+      return { primary: allByMeasure[0]![mi]!, extras: [] };
+    }
+    // Sort active voices in this measure top-to-bottom by average pitch (higher voice stem-up)
+    nonEmpty.sort((a, b) => {
+      const avg = (list: ScoreNoteSlice[]) => {
+        const ps = list.flatMap((s) => s.writtenMidis);
+        return ps.length > 0 ? ps.reduce((x, y) => x + y, 0) / ps.length : 0;
+      };
+      return avg(b) - avg(a);
+    });
+    return {
+      primary: nonEmpty[0]!,
+      extras: nonEmpty.slice(1),
+    };
+  });
+}
+
+export function buildMeasureSlices(
+  measures: ScoreMeasure[],
+  noteSpans: QuantizedNoteSpan[],
+  staff: 'treble' | 'bass',
+  ppq: number,
+  midi: ParsedMidi,
+  enharmonicPref: EnharmonicPreference,
+  legatoSnap: number,
+  isPercussion: boolean
+): ScoreNoteSlice[][] {
+  return buildMeasureVoices(
+    measures,
+    noteSpans,
+    staff,
+    ppq,
+    midi,
+    enharmonicPref,
+    legatoSnap,
+    isPercussion
+  ).map((pack) => pack.primary);
 }

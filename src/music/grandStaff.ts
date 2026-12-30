@@ -21,7 +21,7 @@ import {
 import {
   applyVoiceFilter,
   buildMeasureSkeleton,
-  buildMeasureSlices,
+  buildMeasureVoices,
   chooseQuantizeStepBeats,
   type QuantizedNoteSpan,
 } from './quantize';
@@ -100,13 +100,19 @@ function applyOttavaAnnotations(
   const processStaff = (staff: 'treble' | 'bass') => {
     const entries: Array<{ mIdx: number; slice: ScoreMeasure['trebleSlices'][number] }> = [];
     for (const m of measures) {
-      const list = staff === 'treble' ? m.trebleSlices : m.bassSlices;
-      for (const s of list) {
-        if (!s.isRest && s.writtenMidis.length > 0) {
-          entries.push({ mIdx: m.index, slice: s });
+      const voices =
+        staff === 'treble'
+          ? [m.trebleSlices, ...m.trebleExtraVoices]
+          : [m.bassSlices, ...m.bassExtraVoices];
+      for (const list of voices) {
+        for (const s of list) {
+          if (!s.isRest && s.writtenMidis.length > 0) {
+            entries.push({ mIdx: m.index, slice: s });
+          }
         }
       }
     }
+    entries.sort((a, b) => a.slice.startTick - b.slice.startTick);
     if (entries.length === 0) return;
 
     // Assign desired ottava shift per note slice with hysteresis
@@ -233,8 +239,6 @@ function finalizeSpellingAndAccidentals(measures: ScoreMeasure[], options: Score
         if (sl.isRest) continue;
         sl.pitches = sl.writtenMidis.map((wm) => {
           const sp = spellMidiPitch(wm, m.keySigFifths, options.enharmonicPref);
-          // Tied continuation inside same bar shouldn't re-print accidental unless needed;
-          // tracker naturally returns '' for same pitch in same bar!
           const displayAccidental = sl.tieFromPrev
             ? ''
             : tracker.resolve(sp.letter, sp.accidental, sp.octave);
@@ -251,8 +255,14 @@ function finalizeSpellingAndAccidentals(measures: ScoreMeasure[], options: Score
       }
     };
 
-    run(m.trebleSlices, trebleTracker);
-    run(m.bassSlices, bassTracker);
+    const allTreble = [m.trebleSlices, ...m.trebleExtraVoices]
+      .flat()
+      .sort((a, b) => a.offsetBeats - b.offsetBeats);
+    const allBass = [m.bassSlices, ...m.bassExtraVoices]
+      .flat()
+      .sort((a, b) => a.offsetBeats - b.offsetBeats);
+    run(allTreble, trebleTracker);
+    run(allBass, bassTracker);
   }
 }
 
@@ -264,8 +274,12 @@ function computeRestAndHeldSpans(
 ): { restSpans: RestSpan[]; heldNoteSpans: HeldNoteSpan[] } {
   // Mark full-rest measures and group contiguous multi-bar rests
   for (const m of measures) {
-    const hasTrebleNote = m.trebleSlices.some((s) => !s.isRest);
-    const hasBassNote = m.bassSlices.some((s) => !s.isRest);
+    const hasTrebleNote =
+      m.trebleSlices.some((s) => !s.isRest) ||
+      m.trebleExtraVoices.some((v) => v.some((s) => !s.isRest));
+    const hasBassNote =
+      m.bassSlices.some((s) => !s.isRest) ||
+      m.bassExtraVoices.some((v) => v.some((s) => !s.isRest));
     m.isFullRest = !hasTrebleNote && !hasBassNote;
   }
 
@@ -308,31 +322,36 @@ function computeRestAndHeldSpans(
 
   for (const m of measures) {
     for (const staff of ['treble', 'bass'] as const) {
-      const slices = staff === 'treble' ? m.trebleSlices : m.bassSlices;
-      for (const sl of slices) {
-        if (sl.isRest || sl.writtenMidis.length === 0) continue;
-        const topMidi = sl.soundingMidis[sl.soundingMidis.length - 1] ?? sl.writtenMidis[0]!;
-        const writtenTop = sl.writtenMidis[sl.writtenMidis.length - 1]!;
-        const label = sl.isPercussion
-          ? 'Perc.'
-          : midiToShortName(writtenTop, m.keySigFifths, enharmonicPref);
-        activeSlices.push({
-          startBeat: m.startBeatGlobal + sl.offsetBeats,
-          endBeat: m.startBeatGlobal + sl.offsetBeats + sl.durationBeats,
-          startSec: sl.startSec,
-          endSec: sl.endSec,
-          measureIndex: m.index,
-          staff,
-          midi: topMidi,
-          label,
-          sourceNoteId: sl.sourceNoteIds[0] ?? 0,
-          isTieOrigin: sl.isTieOrigin,
-          fullNoteStartSec: sl.fullNoteStartSec,
-          fullNoteEndSec: sl.fullNoteEndSec,
-          fullNoteStartBeats: sl.fullNoteStartBeats,
-          fullNoteDurationBeats: sl.fullNoteDurationBeats,
-          isPercussion: sl.isPercussion,
-        });
+      const voiceLists =
+        staff === 'treble'
+          ? [m.trebleSlices, ...m.trebleExtraVoices]
+          : [m.bassSlices, ...m.bassExtraVoices];
+      for (const slices of voiceLists) {
+        for (const sl of slices) {
+          if (sl.isRest || sl.writtenMidis.length === 0) continue;
+          const topMidi = sl.soundingMidis[sl.soundingMidis.length - 1] ?? sl.writtenMidis[0]!;
+          const writtenTop = sl.writtenMidis[sl.writtenMidis.length - 1]!;
+          const label = sl.isPercussion
+            ? 'Perc.'
+            : midiToShortName(writtenTop, m.keySigFifths, enharmonicPref);
+          activeSlices.push({
+            startBeat: m.startBeatGlobal + sl.offsetBeats,
+            endBeat: m.startBeatGlobal + sl.offsetBeats + sl.durationBeats,
+            startSec: sl.startSec,
+            endSec: sl.endSec,
+            measureIndex: m.index,
+            staff,
+            midi: topMidi,
+            label,
+            sourceNoteId: sl.sourceNoteIds[0] ?? 0,
+            isTieOrigin: sl.isTieOrigin,
+            fullNoteStartSec: sl.fullNoteStartSec,
+            fullNoteEndSec: sl.fullNoteEndSec,
+            fullNoteStartBeats: sl.fullNoteStartBeats,
+            fullNoteDurationBeats: sl.fullNoteDurationBeats,
+            isPercussion: sl.isPercussion,
+          });
+        }
       }
     }
   }
@@ -500,7 +519,7 @@ export function buildGrandStaffScore(
     });
   }
 
-  const trebleByMeasure = buildMeasureSlices(
+  const trebleByMeasure = buildMeasureVoices(
     measures,
     noteSpans,
     'treble',
@@ -510,7 +529,7 @@ export function buildGrandStaffScore(
     options.legatoSnap,
     isPercussion
   );
-  const bassByMeasure = buildMeasureSlices(
+  const bassByMeasure = buildMeasureVoices(
     measures,
     noteSpans,
     'bass',
@@ -522,8 +541,10 @@ export function buildGrandStaffScore(
   );
 
   for (let i = 0; i < measures.length; i++) {
-    measures[i]!.trebleSlices = trebleByMeasure[i]!;
-    measures[i]!.bassSlices = bassByMeasure[i]!;
+    measures[i]!.trebleSlices = trebleByMeasure[i]!.primary;
+    measures[i]!.trebleExtraVoices = trebleByMeasure[i]!.extras;
+    measures[i]!.bassSlices = bassByMeasure[i]!.primary;
+    measures[i]!.bassExtraVoices = bassByMeasure[i]!.extras;
   }
 
   const ottavaSpans = isPercussion ? [] : applyOttavaAnnotations(measures, options.ottavaMode);

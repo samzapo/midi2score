@@ -153,9 +153,13 @@ function estimateMeasureMinExtra(m: ScoreMeasure, isFirstInSystem: boolean): num
   return extra;
 }
 
-function makeVexNote(sl: ScoreNoteSlice, clef: 'treble' | 'bass'): StaveNote {
+function makeVexNote(
+  sl: ScoreNoteSlice,
+  clef: 'treble' | 'bass',
+  forcedStemDir?: 1 | -1
+): StaveNote {
   if (sl.isRest) {
-    const restKey = clef === 'treble' ? 'b/4' : 'd/3';
+    const restKey = clef === 'treble' ? (forcedStemDir === -1 ? 'f/4' : 'b/4') : (forcedStemDir === -1 ? 'a/2' : 'd/3');
     const sn = new StaveNote({
       clef,
       keys: [restKey],
@@ -173,7 +177,8 @@ function makeVexNote(sl: ScoreNoteSlice, clef: 'treble' | 'bass'): StaveNote {
     clef,
     keys: keys.length > 0 ? keys : [clef === 'treble' ? 'c/4' : 'c/3'],
     duration: sl.vexDuration,
-    autoStem: true,
+    autoStem: forcedStemDir === undefined,
+    stemDirection: forcedStemDir,
   });
 
   sl.pitches.forEach((p, idx) => {
@@ -203,7 +208,8 @@ function beamGroupsForMeter(ts: { numerator: number; denominator: number }): Fra
 function buildVoiceForSlices(
   slices: ScoreNoteSlice[],
   clef: 'treble' | 'bass',
-  measure: ScoreMeasure
+  measure: ScoreMeasure,
+  forcedStemDir?: 1 | -1
 ): { voice: Voice; vexNotes: StaveNote[]; beams: Beam[] } {
   const safeSlices =
     slices.length > 0
@@ -237,7 +243,7 @@ function buildVoiceForSlices(
           } satisfies ScoreNoteSlice,
         ];
 
-  const vexNotes = safeSlices.map((sl) => makeVexNote(sl, clef));
+  const vexNotes = safeSlices.map((sl) => makeVexNote(sl, clef, forcedStemDir));
   const voice = new Voice({
     numBeats: Math.max(1, measure.timeSig.numerator),
     beatValue: Math.max(1, measure.timeSig.denominator),
@@ -251,7 +257,8 @@ function buildVoiceForSlices(
     beams = Beam.generateBeams(vexNotes, {
       groups: beamGroupsForMeter(measure.timeSig),
       beamRests: false,
-      maintainStemDirections: false,
+      maintainStemDirections: forcedStemDir !== undefined,
+      stemDirection: forcedStemDir,
     });
   } catch {
     beams = [];
@@ -319,10 +326,12 @@ export function renderGrandStaffSystem(params: RenderSystemParams): RenderedSyst
   const contentWeights = group.measures.map((m) => {
     const n = Math.max(
       m.trebleSlices.filter((s) => !s.isRest).length,
+      ...m.trebleExtraVoices.map((v) => v.filter((s) => !s.isRest).length),
       m.bassSlices.filter((s) => !s.isRest).length,
+      ...m.bassExtraVoices.map((v) => v.filter((s) => !s.isRest).length),
       1
     );
-    return m.isFullRest ? 1.0 : 1.15 + Math.min(2.6, n * 0.24);
+    return m.isFullRest ? 1.0 : 1.15 + Math.min(3.2, n * 0.24);
   });
   const totalHeaders = headerExtras.reduce((a, b) => a + b, 0);
   const flexSpace = Math.max(group.measures.length * 60, usableWidth - totalHeaders);
@@ -330,14 +339,11 @@ export function renderGrandStaffSystem(params: RenderSystemParams): RenderedSyst
   const mWidths = group.measures.map((_, i) => headerExtras[i]! + (contentWeights[i]! / weightSum) * flexSpace);
 
   const renderedMeasures: MeasureGeometry[] = [];
-  const sliceMap = new Map<string, { slice: ScoreNoteSlice; vexNote: StaveNote; measureIndex: number; staff: 'treble' | 'bass'; noteStartX: number }>();
+  const sliceMap = new Map<string, { slice: ScoreNoteSlice; vexNote: StaveNote; measureIndex: number; staff: 'treble' | 'bass'; noteStartX: number; isSecondaryVoice: boolean }>();
   const staffStaves: Array<{ treble: Stave; bass: Stave; measure: ScoreMeasure; x: number; w: number }> = [];
   const tiesToDraw: Array<{ first: StaveNote; last: StaveNote; firstIdx: number[]; lastIdx: number[] }> = [];
 
-  const prevSliceByStaff: Record<'treble' | 'bass', { slice: ScoreNoteSlice; vexNote: StaveNote } | null> = {
-    treble: null,
-    bass: null,
-  };
+  const prevTiedBySourceKey = new Map<string, { slice: ScoreNoteSlice; vexNote: StaveNote }>();
 
   let curX = marginLeft;
   let actualTrebleTopY = topStaveBoxY + 40;
@@ -405,47 +411,64 @@ export function renderGrandStaffSystem(params: RenderSystemParams): RenderedSyst
     rightLine.setContext(ctx).draw();
     void isLastInSys;
 
-    // Build voices & align both staves simultaneously!
-    const tBuilt = buildVoiceForSlices(m.trebleSlices, 'treble', m);
-    const bBuilt = buildVoiceForSlices(m.bassSlices, 'bass', m);
+    // Build all voices (supports simultaneous sustained notes + fast runs on the same staff!)
+    const trebleSliceLists = [m.trebleSlices, ...m.trebleExtraVoices];
+    const bassSliceLists = [m.bassSlices, ...m.bassExtraVoices];
+    const trebleMulti = trebleSliceLists.length > 1;
+    const bassMulti = bassSliceLists.length > 1;
+
+    const tBuiltList = trebleSliceLists.map((list, vi) =>
+      buildVoiceForSlices(list, 'treble', m, trebleMulti ? (vi === 0 ? 1 : -1) : undefined)
+    );
+    const bBuiltList = bassSliceLists.map((list, vi) =>
+      buildVoiceForSlices(list, 'bass', m, bassMulti ? (vi === 0 ? 1 : -1) : undefined)
+    );
 
     const noteStartX = Math.max(trebleStave.getNoteStartX(), bassStave.getNoteStartX());
     trebleStave.setNoteStartX(noteStartX);
     bassStave.setNoteStartX(noteStartX);
     const formatWidth = Math.max(40, curX + mw - noteStartX - 14);
 
+    const tVoices = tBuiltList.map((b) => b.voice);
+    const bVoices = bBuiltList.map((b) => b.voice);
     try {
       new Formatter()
-        .joinVoices([tBuilt.voice])
-        .joinVoices([bBuilt.voice])
-        .format([tBuilt.voice, bBuilt.voice], formatWidth, { alignRests: true });
+        .joinVoices(tVoices)
+        .joinVoices(bVoices)
+        .format([...tVoices, ...bVoices], formatWidth, { alignRests: true });
     } catch {
       try {
-        new Formatter().format([tBuilt.voice], formatWidth);
-        new Formatter().format([bBuilt.voice], formatWidth);
+        new Formatter().joinVoices(tVoices).format(tVoices, formatWidth);
+        new Formatter().joinVoices(bVoices).format(bVoices, formatWidth);
       } catch {
         // Fallback already has positions
       }
     }
 
-    tBuilt.voice.draw(ctx, trebleStave);
-    bBuilt.voice.draw(ctx, bassStave);
-    tBuilt.beams.forEach((b) => b.setContext(ctx).draw());
-    bBuilt.beams.forEach((b) => b.setContext(ctx).draw());
+    for (const tb of tBuiltList) {
+      tb.voice.draw(ctx, trebleStave);
+      tb.beams.forEach((b) => b.setContext(ctx).draw());
+    }
+    for (const bb of bBuiltList) {
+      bb.voice.draw(ctx, bassStave);
+      bb.beams.forEach((b) => b.setContext(ctx).draw());
+    }
 
-    // Register slice references and build ties within this system
+    // Register slice references and build ties across all voices matching by sourceNoteIds
     const registerStaff = (
       staff: 'treble' | 'bass',
       slices: ScoreNoteSlice[],
-      vexNotes: StaveNote[]
+      vexNotes: StaveNote[],
+      isSecondaryVoice: boolean
     ) => {
       for (let si = 0; si < slices.length && si < vexNotes.length; si++) {
         const sl = slices[si]!;
         const vn = vexNotes[si]!;
-        sliceMap.set(sl.id, { slice: sl, vexNote: vn, measureIndex: m.index, staff, noteStartX });
+        sliceMap.set(sl.id, { slice: sl, vexNote: vn, measureIndex: m.index, staff, noteStartX, isSecondaryVoice });
 
-        if (!sl.isRest && sl.tieFromPrev) {
-          const prev = prevSliceByStaff[staff];
+        const tieKey = `${staff}:${sl.sourceNoteIds.join(',')}`;
+        if (!sl.isRest && sl.tieFromPrev && sl.sourceNoteIds.length > 0) {
+          const prev = prevTiedBySourceKey.get(tieKey);
           if (prev && prev.slice.tieToNext) {
             const count = Math.min(prev.slice.pitches.length, sl.pitches.length);
             const idxs = Array.from({ length: count }, (_, k) => k);
@@ -454,12 +477,16 @@ export function renderGrandStaffSystem(params: RenderSystemParams): RenderedSyst
             }
           }
         }
-        prevSliceByStaff[staff] = sl.isRest ? null : { slice: sl, vexNote: vn };
+        if (!sl.isRest && sl.tieToNext && sl.sourceNoteIds.length > 0) {
+          prevTiedBySourceKey.set(tieKey, { slice: sl, vexNote: vn });
+        } else if (!sl.isRest && sl.sourceNoteIds.length > 0) {
+          prevTiedBySourceKey.delete(tieKey);
+        }
       }
     };
 
-    registerStaff('treble', m.trebleSlices, tBuilt.vexNotes);
-    registerStaff('bass', m.bassSlices, bBuilt.vexNotes);
+    trebleSliceLists.forEach((list, vi) => registerStaff('treble', list, tBuiltList[vi]!.vexNotes, vi > 0));
+    bassSliceLists.forEach((list, vi) => registerStaff('bass', list, bBuiltList[vi]!.vexNotes, vi > 0));
 
     // Measure wash highlight rect spanning full grand staff (treble top -> bass bottom!)
     const washTop = actualTrebleTopY - 8;
@@ -559,7 +586,12 @@ export function renderGrandStaffSystem(params: RenderSystemParams): RenderedSyst
       svgNode.dataset.sliceId = slice.id;
       svgNode.dataset.measureIndex = String(measureIndex);
       svgNode.classList.add('score-slice');
-      if (slice.isRest) svgNode.classList.add('is-rest');
+      if (slice.isRest) {
+        svgNode.classList.add('is-rest');
+        if (entry.isSecondaryVoice) {
+          svgNode.setAttribute('opacity', '0.35');
+        }
+      }
     }
 
     if (!slice.isRest && options.noteLetters !== 'off') {

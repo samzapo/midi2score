@@ -335,6 +335,9 @@ export interface ScoreMeasure {
   lyrics: Array<{ offsetBeats: number; text: string }>;
   trebleSlices: ScoreNoteSlice[];
   bassSlices: ScoreNoteSlice[];
+  /** Additional simultaneous voices on treble/bass when overlapping notes have different durations */
+  trebleExtraVoices: ScoreNoteSlice[][];
+  bassExtraVoices: ScoreNoteSlice[][];
   /** True if neither staff has any pitched notes in this measure */
   isFullRest: boolean;
   /** If part of a contiguous multi-bar rest, 1-based bar index inside that rest & total bars */
