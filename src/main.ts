@@ -22,7 +22,14 @@ import { renderGrandStaffSystem, type RenderedSystemGeometry } from './render/ve
 import { HighlightEngine } from './render/highlightEngine';
 import { SynthEngine } from './audio/synthEngine';
 import { MicListener, listAudioInputDevices, type AudioInputDeviceInfo } from './audio/micListener';
-import { buildListenSteps, matchesListenStep, type ListenStep } from './audio/pitchDetector';
+import {
+  buildListenSteps,
+  classifyRepeatTransition,
+  matchesListenStep,
+  matchesOctaveJumpPitch,
+  type ListenStep,
+  type RepeatTransition,
+} from './audio/pitchDetector';
 import { CountdownHud } from './ui/countdownHud';
 import { ListenHud } from './ui/listenHud';
 import {
@@ -109,8 +116,11 @@ class Midi2ScoreApp {
   private listenLastPollMs = 0;
   private listenFlashUntilMs = 0;
   private listenLastMatchedMidi: number | null = null;
-  private listenLastMatchTimeMs = 0;
-  private listenNeedsRetrigger = false;
+  private listenPrevDetectedMidi: number | null = null;
+  private listenRepeatMode: RepeatTransition = 'none';
+  private listenQuietAccumMs = 0;
+  private listenPeakRmsSinceMatch = 0;
+  private listenMinRmsSinceMatch = Infinity;
   private highlighter: HighlightEngine;
   private countdownHud: CountdownHud;
   private listenHud: ListenHud;
@@ -1195,7 +1205,11 @@ class Midi2ScoreApp {
       this.listenLastPollMs = performance.now();
       this.listenFlashUntilMs = 0;
       this.listenLastMatchedMidi = null;
-      this.listenNeedsRetrigger = false;
+      this.listenPrevDetectedMidi = null;
+      this.listenRepeatMode = 'none';
+      this.listenQuietAccumMs = 0;
+      this.listenPeakRmsSinceMatch = 0;
+      this.listenMinRmsSinceMatch = Infinity;
 
       this.syncListenCursorToMeasure(this.activeMeasureIndex, true);
       this.renderTransportBar();
@@ -1217,8 +1231,12 @@ class Midi2ScoreApp {
     this.mic.stop();
     this.listenMatchedSliceIds.clear();
     this.listenMatchAccumMs = 0;
-    this.listenNeedsRetrigger = false;
+    this.listenRepeatMode = 'none';
+    this.listenQuietAccumMs = 0;
     this.listenLastMatchedMidi = null;
+    this.listenPrevDetectedMidi = null;
+    this.listenPeakRmsSinceMatch = 0;
+    this.listenMinRmsSinceMatch = Infinity;
     this.highlighter.setListenState(null, new Set());
     this.listenHud.update({
       active: false,
@@ -1247,8 +1265,12 @@ class Midi2ScoreApp {
     if (idx === -1) idx = this.listenSteps.length - 1;
     this.listenStepIndex = idx;
     this.listenMatchAccumMs = 0;
-    this.listenNeedsRetrigger = false;
+    this.listenRepeatMode = 'none';
+    this.listenQuietAccumMs = 0;
     this.listenLastMatchedMidi = null;
+    this.listenPrevDetectedMidi = null;
+    this.listenPeakRmsSinceMatch = 0;
+    this.listenMinRmsSinceMatch = Infinity;
 
     // Remove matched coloring from steps at or after the jumped-to cursor
     for (let i = idx; i < this.listenSteps.length; i++) {
@@ -1298,7 +1320,8 @@ class Midi2ScoreApp {
     }
     this.listenStepIndex++;
     this.listenMatchAccumMs = 0;
-    this.listenNeedsRetrigger = false;
+    this.listenRepeatMode = 'none';
+    this.listenQuietAccumMs = 0;
     const nextStep = this.listenSteps[this.listenStepIndex]!;
     this.highlighter.setListenState(new Set(nextStep.sliceIds), this.listenMatchedSliceIds);
     this.synth.seek(nextStep.startSec);
@@ -1318,6 +1341,17 @@ class Midi2ScoreApp {
     let centsError: number | null = null;
     let isMatchedNow = false;
 
+    // Track continuous quiet time and RMS envelope dip for clean re-articulation detection
+    if (rms < gate * 0.85) {
+      this.listenQuietAccumMs += dt;
+    } else {
+      this.listenQuietAccumMs = 0;
+    }
+    if (this.listenRepeatMode !== 'none') {
+      if (rms > this.listenPeakRmsSinceMatch) this.listenPeakRmsSinceMatch = rms;
+      if (rms < this.listenMinRmsSinceMatch) this.listenMinRmsSinceMatch = rms;
+    }
+
     if (step && pitch) {
       const m = matchesListenStep(pitch.midiFloat, step, {
         toleranceCents: this.options.listenToleranceCents,
@@ -1326,42 +1360,67 @@ class Midi2ScoreApp {
       centsError = m.centsError;
       isMatchedNow = m.matched;
 
-      // Release guard for repeated same-pitch notes so a sustained note doesn't race through
-      if (this.listenNeedsRetrigger && this.listenLastMatchedMidi !== null) {
+      // Guard repeated notes & octave jumps (NO blind timer auto-advance!)
+      if (this.listenRepeatMode === 'same-pitch' && this.listenLastMatchedMidi !== null) {
         const prevDiff = this.options.listenAnyOctave
           ? Math.abs(((((pitch.midiFloat - this.listenLastMatchedMidi) % 12) + 18) % 12) - 6) * 100
           : Math.abs(pitch.midiFloat - this.listenLastMatchedMidi) * 100;
-        const timedOut = now - this.listenLastMatchTimeMs >= 320;
-        if (prevDiff > this.options.listenToleranceCents * 1.15 || timedOut) {
-          this.listenNeedsRetrigger = false;
+        const leftPitch = prevDiff > this.options.listenToleranceCents * 1.25;
+        const freshAttack =
+          this.listenPeakRmsSinceMatch > 0 &&
+          this.listenMinRmsSinceMatch <= this.listenPeakRmsSinceMatch * 0.45 &&
+          rms >= Math.max(gate * 1.25, this.listenMinRmsSinceMatch * 1.7);
+        if (leftPitch || freshAttack) {
+          this.listenRepeatMode = 'none';
+        }
+      } else if (
+        this.listenRepeatMode === 'octave-jump' &&
+        this.listenLastMatchedMidi !== null &&
+        this.listenPrevDetectedMidi !== null
+      ) {
+        // Allow matching cleanly if player plays a different pitch class in a chord,
+        // OR actually jumps into the shifted octave relative to what they played!
+        const prevPc = ((this.listenLastMatchedMidi % 12) + 12) % 12;
+        const matchedDifferentPc =
+          m.matched && m.matchedMidi !== null && ((m.matchedMidi % 12) + 12) % 12 !== prevPc;
+        const jumpedOctave = matchesOctaveJumpPitch(
+          pitch.midiFloat,
+          this.listenPrevDetectedMidi,
+          this.listenLastMatchedMidi,
+          step,
+          this.options.listenToleranceCents
+        );
+        if (matchedDifferentPc || jumpedOctave) {
+          isMatchedNow = true;
+        } else {
+          // Still sustaining the old octave — block false auto-progression!
+          isMatchedNow = false;
         }
       }
 
-      if (isMatchedNow && !this.listenNeedsRetrigger) {
+      if (isMatchedNow && this.listenRepeatMode !== 'same-pitch') {
         this.listenMatchAccumMs += dt;
         if (this.listenMatchAccumMs >= this.options.listenHoldMs) {
           for (const id of step.sliceIds) {
             this.listenMatchedSliceIds.add(id);
           }
           this.listenLastMatchedMidi = m.matchedMidi;
-          this.listenLastMatchTimeMs = now;
+          this.listenPrevDetectedMidi = Math.round(pitch.midiFloat);
           this.listenFlashUntilMs = now + 240;
           this.listenMatchAccumMs = 0;
+          this.listenQuietAccumMs = 0;
+          this.listenPeakRmsSinceMatch = rms;
+          this.listenMinRmsSinceMatch = rms;
           this.listenStepIndex++;
 
           const nextStep = this.listenSteps[this.listenStepIndex];
           if (nextStep) {
-            const sharesPitch = nextStep.targetSoundingMidis.some((nm) => {
-              if (this.listenLastMatchedMidi === null) return false;
-              return this.options.listenAnyOctave
-                ? ((nm % 12) + 12) % 12 === ((this.listenLastMatchedMidi % 12) + 12) % 12
-                : nm === this.listenLastMatchedMidi;
-            });
-            this.listenNeedsRetrigger = sharesPitch;
+            this.listenRepeatMode = classifyRepeatTransition(this.listenLastMatchedMidi, nextStep);
             this.highlighter.setListenState(new Set(nextStep.sliceIds), this.listenMatchedSliceIds);
             this.synth.seek(nextStep.startSec);
             this.updateVisualFrame(nextStep.startSec, true, false);
           } else {
+            this.listenRepeatMode = 'none';
             this.highlighter.setListenState(new Set(), this.listenMatchedSliceIds);
             this.updateVisualFrame(step.endSec, false, false);
             this.showToast('Part complete! Great playing.');
@@ -1371,9 +1430,11 @@ class Midi2ScoreApp {
         this.listenMatchAccumMs = Math.max(0, this.listenMatchAccumMs - dt * 1.5);
       }
     } else {
-      // Quiet below gate releases repeated-note guard immediately
-      if (this.listenNeedsRetrigger && rms < gate * 0.85) {
-        this.listenNeedsRetrigger = false;
+      // Quiet below gate for a real breath/release unlocks repeated-note & octave-jump guards
+      if (this.listenRepeatMode === 'same-pitch' && this.listenQuietAccumMs >= 35) {
+        this.listenRepeatMode = 'none';
+      } else if (this.listenRepeatMode === 'octave-jump' && this.listenQuietAccumMs >= 45) {
+        this.listenRepeatMode = 'none';
       }
       this.listenMatchAccumMs = Math.max(0, this.listenMatchAccumMs - dt * 1.5);
     }

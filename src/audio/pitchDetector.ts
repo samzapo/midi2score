@@ -260,3 +260,53 @@ export function matchesListenStep(
     centsError: bestSignedCents,
   };
 }
+
+export type RepeatTransition = 'none' | 'same-pitch' | 'octave-jump';
+
+/**
+ * Classifies how the upcoming target step relates to the note just matched:
+ * - 'octave-jump': shares a pitch class (mod 12) in a different octave (e.g. D4 -> D5)
+ * - 'same-pitch': exact same MIDI pitch (e.g. D4 -> D4)
+ * - 'none': unrelated pitch transition
+ */
+export function classifyRepeatTransition(
+  prevMatchedMidi: number | null,
+  nextStep: ListenStep
+): RepeatTransition {
+  if (prevMatchedMidi === null) return 'none';
+  const prevPc = ((prevMatchedMidi % 12) + 12) % 12;
+  let hasOctaveJump = false;
+  for (const target of nextStep.targetSoundingMidis) {
+    if (target === prevMatchedMidi) return 'same-pitch';
+    if (((target % 12) + 12) % 12 === prevPc && Math.abs(target - prevMatchedMidi) >= 11) {
+      hasOctaveJump = true;
+    }
+  }
+  return hasOctaveJump ? 'octave-jump' : 'none';
+}
+
+/**
+ * Evaluates a step during an active octave-jump guard: the detected pitch must move
+ * to the shifted octave relative to what the player actually played (so playing a whole
+ * song shifted down an octave still works, e.g. D3 -> D4 for a written D4 -> D5 jump,
+ * while holding D4 never falsely triggers D5).
+ */
+export function matchesOctaveJumpPitch(
+  detectedMidiFloat: number,
+  prevDetectedMidi: number,
+  prevTargetMidi: number,
+  nextStep: ListenStep,
+  toleranceCents: number
+): boolean {
+  const prevPc = ((prevTargetMidi % 12) + 12) % 12;
+  for (const target of nextStep.targetSoundingMidis) {
+    if (((target % 12) + 12) % 12 !== prevPc) continue;
+    const expectedShift = target - prevTargetMidi;
+    if (Math.abs(expectedShift) < 11) continue;
+    const expectedDetectedMidi = prevDetectedMidi + expectedShift;
+    if (Math.abs((detectedMidiFloat - expectedDetectedMidi) * 100) <= toleranceCents) {
+      return true;
+    }
+  }
+  return false;
+}

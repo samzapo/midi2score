@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildListenSteps,
+  classifyRepeatTransition,
   detectPitchYin,
   matchesListenStep,
+  matchesOctaveJumpPitch,
   midiToFreq,
   type ListenStep,
 } from '../src/audio/pitchDetector';
@@ -90,5 +92,38 @@ describe('pitchDetector (YIN)', () => {
       expect(steps[i]!.startSec).toBeGreaterThanOrEqual(steps[i - 1]!.startSec);
     }
     expect(steps.every((s) => s.targetSoundingMidis.length >= 1 && s.sliceIds.length >= 1)).toBe(true);
+  });
+
+  it('classifies octave jumps vs same-pitch repeats and requires actual octave shift', () => {
+    const d4Step: ListenStep = {
+      index: 0,
+      measureIndex: 3,
+      startSec: 5,
+      endSec: 5.2,
+      targetSoundingMidis: [62], // D4
+      targetLabels: ['D'],
+      sliceIds: ['d4'],
+    };
+    const d5Step: ListenStep = {
+      index: 1,
+      measureIndex: 3,
+      startSec: 5.2,
+      endSec: 5.5,
+      targetSoundingMidis: [74], // D5 (+12 semitones)
+      targetLabels: ['D'],
+      sliceIds: ['d5'],
+    };
+
+    expect(classifyRepeatTransition(62, d5Step)).toBe('octave-jump');
+    expect(classifyRepeatTransition(62, d4Step)).toBe('same-pitch');
+    expect(classifyRepeatTransition(64, d5Step)).toBe('none');
+
+    // Holding D4 must NOT satisfy the D4 -> D5 octave jump
+    expect(matchesOctaveJumpPitch(62.05, 62, 62, d5Step, 45)).toBe(false);
+    // Actually jumping up to D5 DOES satisfy D4 -> D5
+    expect(matchesOctaveJumpPitch(74.08, 62, 62, d5Step, 45)).toBe(true);
+    // Playing shifted down 1 octave (D3 -> D4) also satisfies written D4 -> D5 jump
+    expect(matchesOctaveJumpPitch(50.0, 50, 62, d5Step, 45)).toBe(false);
+    expect(matchesOctaveJumpPitch(62.0, 50, 62, d5Step, 45)).toBe(true);
   });
 });

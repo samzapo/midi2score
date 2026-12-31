@@ -470,7 +470,7 @@ export function renderSettingsDrawerContent(
           <select id="opt-mic-device" style="flex:1;min-width:0;" aria-label="Microphone device">${micOptions}</select>
           <button class="btn btn-sm" id="btn-refresh-mics" type="button" title="Refresh microphone list">Refresh</button>
         </div>
-        <span class="field-hint">Single-note pitch tracking via mic. For chords, playing any note in the chord on key advances to the next step.</span>
+        <span class="field-hint">Single-note pitch tracking via mic. For chords, any note in the chord advances. Octave jumps require shifting octave or re-attacking.</span>
       </div>
 
       <label class="toggle-line">
