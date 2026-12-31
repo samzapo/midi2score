@@ -171,6 +171,12 @@ export interface ScoreOptions {
   mutedChannels: Record<string, boolean>;
   /** Channel volume trims (0..1.5) */
   channelVolumes: Record<string, number>;
+  /** Microphone wait-mode listening preferences */
+  micDeviceId: string;
+  micSensitivity: number; // RMS gate 0.004..0.06
+  listenToleranceCents: number; // 20..75 cents
+  listenAnyOctave: boolean;
+  listenHoldMs: number; // 25..160 ms steady match before advancing
 }
 
 export const DEFAULT_SCORE_OPTIONS: ScoreOptions = {
@@ -219,6 +225,11 @@ export const DEFAULT_SCORE_OPTIONS: ScoreOptions = {
   loopEndMeasure: null,
   mutedChannels: {},
   channelVolumes: {},
+  micDeviceId: '',
+  micSensitivity: 0.012,
+  listenToleranceCents: 45,
+  listenAnyOctave: true,
+  listenHoldMs: 65,
 };
 
 export interface SpelledPitch {

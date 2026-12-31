@@ -21,7 +21,10 @@ import {
 import { renderGrandStaffSystem, type RenderedSystemGeometry } from './render/vexRenderer';
 import { HighlightEngine } from './render/highlightEngine';
 import { SynthEngine } from './audio/synthEngine';
+import { MicListener, listAudioInputDevices, type AudioInputDeviceInfo } from './audio/micListener';
+import { buildListenSteps, matchesListenStep, type ListenStep } from './audio/pitchDetector';
 import { CountdownHud } from './ui/countdownHud';
+import { ListenHud } from './ui/listenHud';
 import {
   bindDrawerEvents,
   escapeHtml,
@@ -96,8 +99,21 @@ class Midi2ScoreApp {
   private fontsReady = false;
 
   private synth: SynthEngine;
+  private mic: MicListener;
+  private audioInputs: AudioInputDeviceInfo[] = [];
+  private listenActive = false;
+  private listenSteps: ListenStep[] = [];
+  private listenStepIndex = 0;
+  private listenMatchedSliceIds = new Set<string>();
+  private listenMatchAccumMs = 0;
+  private listenLastPollMs = 0;
+  private listenFlashUntilMs = 0;
+  private listenLastMatchedMidi: number | null = null;
+  private listenLastMatchTimeMs = 0;
+  private listenNeedsRetrigger = false;
   private highlighter: HighlightEngine;
   private countdownHud: CountdownHud;
+  private listenHud: ListenHud;
 
   private shellEl!: HTMLElement;
   private fileInput!: HTMLInputElement;
@@ -116,6 +132,11 @@ class Midi2ScoreApp {
   constructor(root: HTMLElement) {
     this.root = root;
     this.countdownHud = new CountdownHud();
+    this.mic = new MicListener();
+    this.listenHud = new ListenHud({
+      onSkip: () => this.skipListenStep(),
+      onStop: () => this.stopListen(false),
+    });
     this.synth = new SynthEngine(this.options, {
       onEnded: () => {
         this.syncPlayButton();
@@ -176,6 +197,7 @@ class Midi2ScoreApp {
 
     this.shellEl.appendChild(this.countdownHud.el);
     this.shellEl.appendChild(this.countdownHud.countInEl);
+    this.shellEl.appendChild(this.listenHud.el);
 
     this.fileInput.addEventListener('change', () => {
       const f = this.fileInput.files?.[0];
@@ -310,6 +332,9 @@ class Midi2ScoreApp {
       } else if (e.key === 'm' || e.key === 'M') {
         e.preventDefault();
         this.toggleKaraokeMute();
+      } else if (e.key === 'w' || e.key === 'W') {
+        e.preventDefault();
+        void this.toggleListen();
       } else if (e.key === 'l' || e.key === 'L') {
         e.preventDefault();
         const next = this.options.noteLetters === 'off' ? 'letterAcc' : 'off';
@@ -357,6 +382,7 @@ class Midi2ScoreApp {
   }
 
   private activateMidi(parsed: ParsedMidi) {
+    this.stopListen(true);
     this.synth.stop();
     this.midi = parsed;
     this.synth.loadMidi(parsed);
@@ -422,6 +448,11 @@ class Midi2ScoreApp {
     );
     this.synth.updateOptions(this.options);
     this.highlighter.setOptions(this.options);
+    this.listenSteps = buildListenSteps(this.score);
+    if (this.listenActive) {
+      this.listenMatchedSliceIds.clear();
+      this.syncListenCursorToMeasure(this.activeMeasureIndex, true);
+    }
   }
 
   private updateOptions(patch: Partial<ScoreOptions>, rebuildScore = false, rerender = false) {
@@ -590,6 +621,9 @@ class Midi2ScoreApp {
             <button class="seg-btn karaoke-mute ${this.options.karaokeMode === 'mute-mine' ? 'active' : ''}" data-q-karaoke="mute-mine" type="button">Mute Mine</button>
             <button class="seg-btn karaoke-solo ${this.options.karaokeMode === 'solo-mine' ? 'active' : ''}" data-q-karaoke="solo-mine" type="button">Solo</button>
           </div>
+          <button class="btn btn-sm ${this.listenActive ? 'btn-teal' : ''}" id="btn-listen" type="button" title="Microphone Wait Mode: advances as you play each note (W)">
+            ${icons.mic} ${this.listenActive ? 'Listening' : 'Listen'}
+          </button>
           <select class="quick-select" id="q-voice" title="My part synth voice">
             <option value="auto" ${this.options.soloVoice === 'auto' ? 'selected' : ''}>Voice: Auto</option>
             <option value="sax" ${this.options.soloVoice === 'sax' ? 'selected' : ''}>Voice: Sax</option>
@@ -634,6 +668,9 @@ class Midi2ScoreApp {
       });
     });
 
+    this.transportBar.querySelector('#btn-listen')?.addEventListener('click', () => {
+      void this.toggleListen();
+    });
     this.transportBar.querySelector('#q-voice')?.addEventListener('change', (e) => {
       this.updateOptions({ soloVoice: (e.target as HTMLSelectElement).value as ScoreOptions['soloVoice'] }, false, false);
     });
@@ -684,7 +721,7 @@ class Midi2ScoreApp {
           .join('')}
       </div>
       <div class="drawer-body" id="drawer-body">
-        ${renderSettingsDrawerContent(this.drawerTab, this.midi, this.score, this.options)}
+        ${renderSettingsDrawerContent(this.drawerTab, this.midi, this.score, this.options, this.audioInputs, this.listenActive)}
       </div>
     `;
 
@@ -698,6 +735,9 @@ class Midi2ScoreApp {
       b.addEventListener('click', () => {
         this.drawerTab = b.dataset.drawerTab as DrawerTab;
         this.renderDrawer();
+        if (this.drawerTab === 'practice' && this.audioInputs.length === 0) {
+          void this.refreshAudioInputs(false);
+        }
       });
     });
 
@@ -709,6 +749,9 @@ class Midi2ScoreApp {
       setChannelVolume: (k, v) => this.setChannelVolume(k, v),
       printScore: () => this.printScore(),
       exportMidi: () => this.exportCurrentMidi(),
+      toggleListen: () => void this.toggleListen(),
+      refreshMics: () => void this.refreshAudioInputs(true),
+      changeMicDevice: (deviceId) => void this.changeMicDevice(deviceId),
     });
   }
 
@@ -878,6 +921,9 @@ class Midi2ScoreApp {
 
   private togglePlayPause() {
     if (!this.score) return;
+    if (this.listenActive) {
+      this.stopListen(true);
+    }
     if (this.synth.isPlaying()) {
       this.synth.pause();
       // Keep fullscreen chrome hidden on Space pause; mouse movement reveals it.
@@ -901,6 +947,10 @@ class Midi2ScoreApp {
     if (!this.score || this.score.measures.length === 0) return;
     const clamped = Math.max(0, Math.min(this.score.measures.length - 1, measureIndex));
     const target = this.score.measures[clamped]!;
+    if (this.listenActive) {
+      this.syncListenCursorToMeasure(clamped, true);
+      return;
+    }
     this.synth.seek(target.startSec);
     this.updateVisualFrame(target.startSec, this.synth.isPlaying(), true);
   }
@@ -940,6 +990,8 @@ class Midi2ScoreApp {
 
         if (playing) {
           this.updateVisualFrame(sec, true, false);
+        } else if (this.listenActive) {
+          this.pollListenFrame();
         }
       }
       this.rafId = window.requestAnimationFrame(loop);
@@ -1080,9 +1132,277 @@ class Midi2ScoreApp {
     }, 2800);
   }
 
+  private async refreshAudioInputs(showToastOnDone: boolean) {
+    this.audioInputs = await listAudioInputDevices();
+    if (this.drawerOpen && this.drawerTab === 'practice') {
+      this.renderDrawer();
+    }
+    if (showToastOnDone) {
+      const count = this.audioInputs.length;
+      this.showToast(count === 0 ? 'No microphones found' : `Found ${count} microphone${count === 1 ? '' : 's'}`);
+    }
+  }
+
+  private async changeMicDevice(deviceId: string) {
+    this.options = { ...this.options, micDeviceId: deviceId };
+    saveOptions(this.options);
+    if (this.listenActive) {
+      try {
+        const info = await this.mic.start(deviceId);
+        this.showToast(`Mic switched: ${info.label}`);
+      } catch (err) {
+        this.stopListen(true);
+        const msg = err instanceof Error ? err.message : 'Unable to switch microphone.';
+        this.showToast(msg, true);
+      }
+    }
+  }
+
+  private async toggleListen() {
+    if (!this.score) return;
+    if (this.listenActive) {
+      this.stopListen(false);
+      return;
+    }
+
+    if (this.score.channel.isPercussion) {
+      this.showToast('Microphone pitch tracking works on melodic channels (not percussion).', true);
+      return;
+    }
+
+    this.listenSteps = buildListenSteps(this.score);
+    if (this.listenSteps.length === 0) {
+      this.showToast('No pitched notes found in the selected part.', true);
+      return;
+    }
+
+    // Pause synth playback so the microphone doesn't pick up app audio
+    if (this.synth.isPlaying()) {
+      this.synth.pause();
+      this.syncPlayButton();
+    }
+
+    try {
+      const info = await this.mic.start(this.options.micDeviceId);
+      // Refresh device labels now that permission has been granted
+      this.audioInputs = await listAudioInputDevices();
+      if (!this.options.micDeviceId && this.mic.getActiveDeviceId()) {
+        // Keep system default selected unless user explicitly chose one
+      }
+      this.listenActive = true;
+      this.listenMatchedSliceIds.clear();
+      this.listenMatchAccumMs = 0;
+      this.listenLastPollMs = performance.now();
+      this.listenFlashUntilMs = 0;
+      this.listenLastMatchedMidi = null;
+      this.listenNeedsRetrigger = false;
+
+      this.syncListenCursorToMeasure(this.activeMeasureIndex, true);
+      this.renderTransportBar();
+      if (this.drawerOpen && this.drawerTab === 'practice') this.renderDrawer();
+      this.showToast(`Listening (${info.label}) — play the highlighted note`);
+    } catch (err) {
+      const msg = err instanceof Error && err.name === 'NotAllowedError'
+        ? 'Microphone permission denied — allow mic access in your browser.'
+        : err instanceof Error
+          ? err.message
+          : 'Could not open microphone.';
+      this.showToast(msg, true);
+    }
+  }
+
+  private stopListen(silent: boolean) {
+    const wasActive = this.listenActive;
+    this.listenActive = false;
+    this.mic.stop();
+    this.listenMatchedSliceIds.clear();
+    this.listenMatchAccumMs = 0;
+    this.listenNeedsRetrigger = false;
+    this.listenLastMatchedMidi = null;
+    this.highlighter.setListenState(null, new Set());
+    this.listenHud.update({
+      active: false,
+      step: null,
+      stepIndex: 0,
+      totalSteps: this.listenSteps.length,
+      detected: null,
+      rms: 0,
+      gateRms: this.options.micSensitivity,
+      matchedFlash: false,
+      holdProgress: 0,
+      centsError: null,
+      isComplete: false,
+    });
+    if (wasActive && this.midi) {
+      this.renderTransportBar();
+      if (this.drawerOpen && this.drawerTab === 'practice') this.renderDrawer();
+      this.updateVisualFrame(this.synth.getCurrentSongSec(), this.synth.isPlaying(), true);
+      if (!silent) this.showToast('Microphone listening stopped');
+    }
+  }
+
+  private syncListenCursorToMeasure(measureIndex: number, snapScroll: boolean) {
+    if (!this.score || this.listenSteps.length === 0) return;
+    let idx = this.listenSteps.findIndex((s) => s.measureIndex >= measureIndex);
+    if (idx === -1) idx = this.listenSteps.length - 1;
+    this.listenStepIndex = idx;
+    this.listenMatchAccumMs = 0;
+    this.listenNeedsRetrigger = false;
+    this.listenLastMatchedMidi = null;
+
+    // Remove matched coloring from steps at or after the jumped-to cursor
+    for (let i = idx; i < this.listenSteps.length; i++) {
+      for (const id of this.listenSteps[i]!.sliceIds) {
+        this.listenMatchedSliceIds.delete(id);
+      }
+    }
+
+    const step = this.listenSteps[this.listenStepIndex]!;
+    this.highlighter.setListenState(new Set(step.sliceIds), this.listenMatchedSliceIds);
+    this.synth.seek(step.startSec);
+    this.updateVisualFrame(step.startSec, false, snapScroll);
+    this.listenHud.update({
+      active: true,
+      step,
+      stepIndex: this.listenStepIndex,
+      totalSteps: this.listenSteps.length,
+      detected: null,
+      rms: 0,
+      gateRms: this.options.micSensitivity,
+      matchedFlash: false,
+      holdProgress: 0,
+      centsError: null,
+      isComplete: false,
+    });
+  }
+
+  private skipListenStep() {
+    if (!this.listenActive || this.listenSteps.length === 0) return;
+    if (this.listenStepIndex >= this.listenSteps.length - 1) {
+      this.listenStepIndex = this.listenSteps.length;
+      this.highlighter.setListenState(new Set(), this.listenMatchedSliceIds);
+      this.listenHud.update({
+        active: true,
+        step: null,
+        stepIndex: this.listenSteps.length,
+        totalSteps: this.listenSteps.length,
+        detected: null,
+        rms: 0,
+        gateRms: this.options.micSensitivity,
+        matchedFlash: false,
+        holdProgress: 0,
+        centsError: null,
+        isComplete: true,
+      });
+      return;
+    }
+    this.listenStepIndex++;
+    this.listenMatchAccumMs = 0;
+    this.listenNeedsRetrigger = false;
+    const nextStep = this.listenSteps[this.listenStepIndex]!;
+    this.highlighter.setListenState(new Set(nextStep.sliceIds), this.listenMatchedSliceIds);
+    this.synth.seek(nextStep.startSec);
+    this.updateVisualFrame(nextStep.startSec, true, false);
+  }
+
+  private pollListenFrame() {
+    const now = performance.now();
+    const dt = Math.min(80, Math.max(0, now - this.listenLastPollMs));
+    this.listenLastPollMs = now;
+
+    const isComplete = this.listenStepIndex >= this.listenSteps.length;
+    const step = isComplete ? null : this.listenSteps[this.listenStepIndex]!;
+    const { rms, pitch } = this.mic.poll(this.options.micSensitivity);
+    const gate = this.options.micSensitivity;
+
+    let centsError: number | null = null;
+    let isMatchedNow = false;
+
+    if (step && pitch) {
+      const m = matchesListenStep(pitch.midiFloat, step, {
+        toleranceCents: this.options.listenToleranceCents,
+        anyOctave: this.options.listenAnyOctave,
+      });
+      centsError = m.centsError;
+      isMatchedNow = m.matched;
+
+      // Release guard for repeated same-pitch notes so a sustained note doesn't race through
+      if (this.listenNeedsRetrigger && this.listenLastMatchedMidi !== null) {
+        const prevDiff = this.options.listenAnyOctave
+          ? Math.abs(((((pitch.midiFloat - this.listenLastMatchedMidi) % 12) + 18) % 12) - 6) * 100
+          : Math.abs(pitch.midiFloat - this.listenLastMatchedMidi) * 100;
+        const timedOut = now - this.listenLastMatchTimeMs >= 320;
+        if (prevDiff > this.options.listenToleranceCents * 1.15 || timedOut) {
+          this.listenNeedsRetrigger = false;
+        }
+      }
+
+      if (isMatchedNow && !this.listenNeedsRetrigger) {
+        this.listenMatchAccumMs += dt;
+        if (this.listenMatchAccumMs >= this.options.listenHoldMs) {
+          for (const id of step.sliceIds) {
+            this.listenMatchedSliceIds.add(id);
+          }
+          this.listenLastMatchedMidi = m.matchedMidi;
+          this.listenLastMatchTimeMs = now;
+          this.listenFlashUntilMs = now + 240;
+          this.listenMatchAccumMs = 0;
+          this.listenStepIndex++;
+
+          const nextStep = this.listenSteps[this.listenStepIndex];
+          if (nextStep) {
+            const sharesPitch = nextStep.targetSoundingMidis.some((nm) => {
+              if (this.listenLastMatchedMidi === null) return false;
+              return this.options.listenAnyOctave
+                ? ((nm % 12) + 12) % 12 === ((this.listenLastMatchedMidi % 12) + 12) % 12
+                : nm === this.listenLastMatchedMidi;
+            });
+            this.listenNeedsRetrigger = sharesPitch;
+            this.highlighter.setListenState(new Set(nextStep.sliceIds), this.listenMatchedSliceIds);
+            this.synth.seek(nextStep.startSec);
+            this.updateVisualFrame(nextStep.startSec, true, false);
+          } else {
+            this.highlighter.setListenState(new Set(), this.listenMatchedSliceIds);
+            this.updateVisualFrame(step.endSec, false, false);
+            this.showToast('Part complete! Great playing.');
+          }
+        }
+      } else {
+        this.listenMatchAccumMs = Math.max(0, this.listenMatchAccumMs - dt * 1.5);
+      }
+    } else {
+      // Quiet below gate releases repeated-note guard immediately
+      if (this.listenNeedsRetrigger && rms < gate * 0.85) {
+        this.listenNeedsRetrigger = false;
+      }
+      this.listenMatchAccumMs = Math.max(0, this.listenMatchAccumMs - dt * 1.5);
+    }
+
+    // Keep smooth scroll tracking live toward active listen step
+    if (step && this.options.viewMode === 'scroll') {
+      this.highlighter.update(step.startSec, true, false);
+    }
+
+    const activeStep = this.listenStepIndex < this.listenSteps.length ? this.listenSteps[this.listenStepIndex]! : null;
+    this.listenHud.update({
+      active: true,
+      step: activeStep,
+      stepIndex: this.listenStepIndex,
+      totalSteps: this.listenSteps.length,
+      detected: pitch,
+      rms,
+      gateRms: gate,
+      matchedFlash: now < this.listenFlashUntilMs,
+      holdProgress: Math.min(1, this.listenMatchAccumMs / Math.max(1, this.options.listenHoldMs)),
+      centsError,
+      isComplete: this.listenStepIndex >= this.listenSteps.length,
+    });
+  }
+
   destroy() {
     if (this.rafId !== null) window.cancelAnimationFrame(this.rafId);
     this.resizeObserver?.disconnect();
+    this.mic.stop();
     this.synth.stop();
   }
 }

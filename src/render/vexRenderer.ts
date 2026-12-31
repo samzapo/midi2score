@@ -830,7 +830,7 @@ export function renderGrandStaffSystem(params: RenderSystemParams): RenderedSyst
     });
   }
 
-  // Playhead cursor line (moved smoothly via x1/x2 attribute at 60fps!)
+  // Playhead cursor line (behind noteheads so letters inside active notes stay sharp)
   const playheadLine = svgEl('line', {
     x1: '0',
     x2: '0',
@@ -842,7 +842,7 @@ export function renderGrandStaffSystem(params: RenderSystemParams): RenderedSyst
     opacity: '0',
     class: 'score-playhead',
   });
-  overlayLayer.appendChild(playheadLine);
+  bgLayer.appendChild(playheadLine);
 
   svg.appendChild(overlayLayer);
   svg.appendChild(hitLayer);

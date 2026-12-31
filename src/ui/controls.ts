@@ -19,6 +19,7 @@ import type {
 } from '../music/types';
 import { KEY_SIG_OPTIONS, TRANSPOSE_PRESETS, midiToShortName } from '../music/theory';
 import type { ExtractedVoiceLayer } from '../music/voiceSplit';
+import type { AudioInputDeviceInfo } from '../audio/micListener';
 import { icons } from './icons';
 
 export type DrawerTab = 'score' | 'audio' | 'practice' | 'display';
@@ -100,6 +101,7 @@ export function renderShortcutsModalHtml(): string {
           <kbd>0 / Home</kbd><span>Restart from measure 1</span>
           <kbd>F</kbd><span>Toggle Fullscreen mode</span>
           <kbd>M</kbd><span>Toggle Karaoke Mute My Part</span>
+          <kbd>W</kbd><span>Toggle Microphone Wait / Listen Mode</span>
           <kbd>L</kbd><span>Toggle letters inside noteheads</span>
           <kbd>C</kbd><span>Toggle metronome click</span>
           <kbd>[ / ]</kbd><span>Slower / Faster practice tempo</span>
@@ -177,7 +179,9 @@ export function renderSettingsDrawerContent(
   tab: DrawerTab,
   midi: ParsedMidi,
   score: BuiltScore,
-  options: ScoreOptions
+  options: ScoreOptions,
+  audioInputs: AudioInputDeviceInfo[] = [],
+  listenActive = false
 ): string {
   if (tab === 'score') {
     const presetOptions = TRANSPOSE_PRESETS.map(
@@ -445,7 +449,62 @@ export function renderSettingsDrawerContent(
 
   if (tab === 'practice') {
     const maxBar = Math.max(1, score.measures.length);
+    const micOptions = [
+      `<option value="" ${options.micDeviceId === '' ? 'selected' : ''}>System default microphone</option>`,
+      ...audioInputs.map(
+        (d) =>
+          `<option value="${escapeHtml(d.deviceId)}" ${options.micDeviceId === d.deviceId ? 'selected' : ''}>${escapeHtml(d.label)}</option>`
+      ),
+    ].join('');
+
     return `
+      <div class="field">
+        <div class="field-row">
+          <label>Microphone Listen (Wait Mode)</label>
+          <span class="quick-val">${listenActive ? 'Listening' : 'Off'}</span>
+        </div>
+        <button class="btn ${listenActive ? 'btn-teal' : 'btn-primary'}" id="btn-drawer-listen" type="button" style="width:100%;justify-content:center;">
+          ${icons.mic} ${listenActive ? 'Stop Listening (W)' : 'Start Listening (W)'}
+        </button>
+        <div style="display:flex;gap:6px;margin-top:4px;">
+          <select id="opt-mic-device" style="flex:1;min-width:0;" aria-label="Microphone device">${micOptions}</select>
+          <button class="btn btn-sm" id="btn-refresh-mics" type="button" title="Refresh microphone list">Refresh</button>
+        </div>
+        <span class="field-hint">Single-note pitch tracking via mic. For chords, playing any note in the chord on key advances to the next step.</span>
+      </div>
+
+      <label class="toggle-line">
+        <span>Match any octave (on key)</span>
+        <input id="opt-listen-any-oct" type="checkbox" ${options.listenAnyOctave ? 'checked' : ''} />
+      </label>
+
+      <div class="field">
+        <div class="field-row">
+          <label for="opt-listen-tol">Pitch tolerance</label>
+          <span class="quick-val">±${options.listenToleranceCents}¢</span>
+        </div>
+        <input id="opt-listen-tol" type="range" min="20" max="75" step="5" value="${options.listenToleranceCents}" />
+      </div>
+
+      <div class="field">
+        <div class="field-row">
+          <label for="opt-mic-gate">Mic noise gate (sensitivity)</label>
+          <span class="quick-val">${options.micSensitivity.toFixed(3)}</span>
+        </div>
+        <input id="opt-mic-gate" type="range" min="0.004" max="0.05" step="0.002" value="${options.micSensitivity}" />
+        <span class="field-hint">Lower catches quieter webcam mics; raise if room noise triggers false notes.</span>
+      </div>
+
+      <div class="field">
+        <div class="field-row">
+          <label for="opt-listen-hold">Match hold time</label>
+          <span class="quick-val">${options.listenHoldMs} ms</span>
+        </div>
+        <input id="opt-listen-hold" type="range" min="25" max="160" step="5" value="${options.listenHoldMs}" />
+      </div>
+
+      <div class="drawer-divider"></div>
+
       <div class="field">
         <div class="field-row">
           <label for="opt-tempo-scale">Practice tempo</label>
@@ -582,6 +641,9 @@ export function bindDrawerEvents(
     setChannelVolume: (key: string, vol: number) => void;
     printScore: () => void;
     exportMidi: () => void;
+    toggleListen: () => void;
+    refreshMics: () => void;
+    changeMicDevice: (deviceId: string) => void;
   }
 ) {
   const on = <T extends HTMLElement>(sel: string, ev: string, fn: (el: T, e: Event) => void) => {
@@ -644,6 +706,13 @@ export function bindDrawerEvents(
   });
 
   // Practice tab
+  on<HTMLButtonElement>('#btn-drawer-listen', 'click', () => actions.toggleListen());
+  on<HTMLButtonElement>('#btn-refresh-mics', 'click', () => actions.refreshMics());
+  on<HTMLSelectElement>('#opt-mic-device', 'change', (el) => actions.changeMicDevice(el.value));
+  on<HTMLInputElement>('#opt-listen-any-oct', 'change', (el) => actions.updateOptions({ listenAnyOctave: el.checked }, false, false));
+  on<HTMLInputElement>('#opt-listen-tol', 'input', (el) => actions.updateOptions({ listenToleranceCents: Number(el.value) }, false, false));
+  on<HTMLInputElement>('#opt-mic-gate', 'input', (el) => actions.updateOptions({ micSensitivity: Number(el.value) }, false, false));
+  on<HTMLInputElement>('#opt-listen-hold', 'input', (el) => actions.updateOptions({ listenHoldMs: Number(el.value) }, false, false));
   on<HTMLInputElement>('#opt-tempo-scale', 'input', (el) => actions.updateOptions({ tempoScale: Number(el.value) }, false, false));
   drawerBody.querySelectorAll<HTMLButtonElement>('[data-set-tempo]').forEach((b) => {
     b.addEventListener('click', () => actions.updateOptions({ tempoScale: Number(b.dataset.setTempo) }, false, false));

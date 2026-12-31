@@ -87,6 +87,8 @@ export class HighlightEngine {
   private options: ScoreOptions;
   private activeMeasure: MeasureGeometry | null = null;
   private activeSlices = new Set<SliceGeometry>();
+  private listenMatchedSliceIds = new Set<string>();
+  private listenTargetSliceIds: Set<string> | null = null;
   private lastSpreadKey = '';
   private scrollTrack: HTMLElement | null = null;
   private viewportEl: HTMLElement | null = null;
@@ -100,6 +102,15 @@ export class HighlightEngine {
 
   setOptions(options: ScoreOptions) {
     this.options = options;
+  }
+
+  /**
+   * Highlights Wait/Listen-mode target slice(s) in amber and completed slices in green.
+   * Pass null for targetIds to return to normal playback highlighting.
+   */
+  setListenState(targetIds: Set<string> | null, matchedIds: Set<string>) {
+    this.listenTargetSliceIds = targetIds;
+    this.listenMatchedSliceIds = matchedIds;
   }
 
   bind(
@@ -140,15 +151,25 @@ export class HighlightEngine {
     if (sl.el) {
       sl.el.classList.toggle('is-active', active);
     }
+    const isMatched = !active && this.listenMatchedSliceIds.has(sl.sliceId);
+    if (sl.el) {
+      sl.el.classList.toggle('is-matched', isMatched);
+    }
     if (sl.alphaCircles.length > 0) {
-      const accent = this.options.theme === 'dark' ? '#f5a623' : '#e06d00';
+      const isDark = this.options.theme === 'dark';
+      const accent = isDark ? '#f5a623' : '#e06d00';
+      const matchedFill = isDark ? '#10b981' : '#059669';
       const darkInk = '#111318';
       const lightInk = '#ffffff';
       for (const c of sl.alphaCircles) {
         if (active) {
           c.setAttribute('fill', accent);
-          c.setAttribute('stroke', this.options.theme === 'dark' ? '#ffe08a' : '#8a3d00');
+          c.setAttribute('stroke', isDark ? '#ffe08a' : '#8a3d00');
           c.setAttribute('stroke-width', '2.5');
+        } else if (isMatched) {
+          c.setAttribute('fill', matchedFill);
+          c.setAttribute('stroke', isDark ? '#6ee7b7' : '#065f46');
+          c.setAttribute('stroke-width', '1.8');
         } else {
           c.setAttribute('fill', c.dataset.defaultFill ?? '#111');
           c.setAttribute('stroke', c.dataset.defaultStroke ?? '#111');
@@ -156,7 +177,13 @@ export class HighlightEngine {
         }
       }
       for (const t of sl.alphaTexts) {
-        t.setAttribute('fill', active ? (this.options.theme === 'dark' ? darkInk : lightInk) : (t.dataset.defaultFill ?? '#fff'));
+        if (active) {
+          t.setAttribute('fill', isDark ? darkInk : lightInk);
+        } else if (isMatched) {
+          t.setAttribute('fill', lightInk);
+        } else {
+          t.setAttribute('fill', t.dataset.defaultFill ?? '#fff');
+        }
       }
     }
   }
@@ -304,15 +331,31 @@ export class HighlightEngine {
       }
     }
 
-    // Highlight active note slices & softly mark played ones
+    // Highlight active note slices & softly mark played/matched ones
     const nextActive = new Set<SliceGeometry>();
     for (const sl of sys.slices) {
-      if (!sl.isRest && timeSec >= sl.startSec - 0.015 && timeSec < sl.endSec - 0.01) {
+      const isListenTarget =
+        this.listenTargetSliceIds !== null && this.listenTargetSliceIds.has(sl.sliceId);
+      const isPlaybackActive =
+        this.listenTargetSliceIds === null &&
+        !sl.isRest &&
+        timeSec >= sl.startSec - 0.015 &&
+        timeSec < sl.endSec - 0.01;
+      if (isListenTarget || isPlaybackActive) {
         nextActive.add(sl);
       }
       if (sl.el) {
-        const played = !sl.isRest && timeSec >= sl.endSec + 0.01;
+        const isMatched = !sl.isRest && this.listenMatchedSliceIds.has(sl.sliceId);
+        const wasMatched = sl.el.classList.contains('is-matched');
+        const played =
+          !sl.isRest &&
+          !isMatched &&
+          this.listenTargetSliceIds === null &&
+          timeSec >= sl.endSec + 0.01;
         sl.el.classList.toggle('is-played', played);
+        if (!isListenTarget && !isPlaybackActive && isMatched !== wasMatched) {
+          this.setSliceActive(sl, false);
+        }
       }
     }
     for (const old of this.activeSlices) {
